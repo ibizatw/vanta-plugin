@@ -1,0 +1,54 @@
+{
+  "name": "vanta-plugin",
+  "version": "0.1.0",
+  "description": "Use Vanta with live GoWarehouse products, inventory, orders, inbounds, returns, and warehouse operations.",
+  "author": {
+    "name": "Vanta",
+    "url": "https://gowarehouse.ai"
+  },
+  "homepage": "https://gowarehouse.ai",
+  "keywords": [
+    "vanta",
+    "gowarehouse",
+    "warehouse",
+    "wms",
+    "inventory",
+    "stock",
+    "products",
+    "orders",
+    "shipping",
+    "inbound",
+    "returns",
+    "倉庫",
+    "倉儲",
+    "庫存",
+    "訂單",
+    "出貨",
+    "入庫",
+    "退貨"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Vanta for GoWarehouse",
+    "shortDescription": "Ask about products, stock, orders, and warehouse work.",
+    "longDescription": "Connect ChatGPT and Codex to your live GoWarehouse data through OAuth. Search products and inventory, check orders and shipments, manage inbound and return workflows, and consult GoWarehouse operating rules.",
+    "developerName": "Vanta",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://gowarehouse.ai",
+    "privacyPolicyURL": "https://gowarehouse.ai/privacy",
+    "termsOfServiceURL": "https://gowarehouse.ai/terms",
+    "brandColor": "#008ED8",
+    "composerIcon": "./assets/gowarehouse-icon.svg",
+    "logo": "./assets/gowarehouse-icon.svg",
+    "defaultPrompt": [
+      "查詢目前庫存不足的商品。",
+      "列出最近待處理的訂單與出貨狀態。",
+      "查看本週入庫與退貨進度。"
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

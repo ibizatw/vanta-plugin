@@ -1,0 +1,13 @@
+interface:
+  display_name: "Vanta"
+  short_description: "Use live GoWarehouse data for warehouse operations"
+  default_prompt: "Use $vanta to check my current warehouse operations."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "vanta"
+      description: "Vanta GoWarehouse warehouse management tools"
+      transport: "streamable_http"
+      url: "https://mcp.gowarehouse.ai/mcp"
+policy:
+  allow_implicit_invocation: true

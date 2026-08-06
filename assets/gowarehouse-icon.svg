@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="45" height="45" viewBox="0 0 45 45" xmlns="http://www.w3.org/2000/svg">
+  <title>GoWarehouse</title>
+  <polygon fill="#008ED8" points="7.6 15 7.6 7.5 30 7.5 30 0.2 0.1 0.2 0.1 37.4 30 37.4 30 15"/>
+  <rect fill="#FCCC27" x="7.5" y="15" width="30" height="29.8"/>
+  <g transform="translate(7 15)" fill="#00A452">
+    <polygon points="23 0 15.6 0 15.6 14.9 0.5 14.9 0.5 22.4 23 22.4"/>
+    <rect x="8.1" y="0" width="15" height="7.5"/>
+  </g>
+</svg>
