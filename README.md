@@ -46,7 +46,6 @@ Publishing this repository does not publish the plugin listing. Public availabil
 
 ## Before public submission
 
-- Create the approved GitHub remote and add its URL to `plugin.json` if the source repository will be public.
 - Confirm the public website and add a dedicated plugin support URL; privacy policy and terms-of-service URLs are already included.
 - Add approved marketplace screenshots and final icon variants if required.
 - Verify OAuth discovery and the OpenAI domain challenge on the production host.
