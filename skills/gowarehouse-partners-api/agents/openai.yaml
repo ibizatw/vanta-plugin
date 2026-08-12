@@ -1,0 +1,4 @@
+interface:
+  display_name: "GoWarehouse Partners API"
+  short_description: "Build reliable GoWarehouse API integrations"
+  default_prompt: "Use $gowarehouse-partners-api to design a reliable order integration with GoWarehouse."

@@ -1,17 +1,28 @@
 # Vanta for GoWarehouse
 
-Vanta is the official GoWarehouse plugin for ChatGPT and Codex. It connects to live warehouse data through the hosted GoWarehouse MCP server and OAuth.
+Vanta is the official GoWarehouse plugin for ChatGPT, Codex, and compatible skill-based agents. It connects operational users to live warehouse data through the hosted GoWarehouse MCP server and helps developers build reliable GoWarehouse Partners API integrations.
 
-The plugin is designed to activate naturally for warehouse work, including products and SKUs, inventory and batches, orders and shipments, inbound receiving, returns, stock movements, and GoWarehouse operating rules. Users may also invoke the bundled `$vanta` skill explicitly.
+The plugin separates two use cases: `$vanta` handles live warehouse work, while `$gowarehouse-partners-api` explains and supports ERP, ecommerce, OMS, and webhook integrations against Partners API v1.
 
 ## Contents
 
 - `.codex-plugin/plugin.json` — plugin listing and discovery metadata
 - `.mcp.json` — production Streamable HTTP MCP endpoint
-- `skills/vanta/` — warehouse intent routing and safe-operation guidance
+- `skills/vanta/` — live warehouse intent routing and safe-operation guidance
+- `skills/gowarehouse-partners-api/` — Partners API contracts, document lifecycles, integration patterns, and current OpenAPI lookup
 - `assets/` — GoWarehouse brand assets used by the plugin UI
 
 The MCP server implementation lives in the separate `vanta-mcp` repository. This repository contains no OAuth client secret, access token, customer credential, or warehouse data.
+
+## Install the Partners API skill
+
+Install only the developer-integration skill into a compatible agent such as Claude Code or Codex:
+
+```bash
+npx skills add ibizatw/vanta-plugin --skill gowarehouse-partners-api
+```
+
+Start a new agent session after installation, then invoke `$gowarehouse-partners-api` explicitly or ask about a GoWarehouse Partners API integration. The skill does not require a GoWarehouse token to explain, design, generate, or review integration code.
 
 ## Production connection
 
@@ -27,8 +38,11 @@ From a Codex development environment containing the built-in plugin and skill va
 
 ```bash
 python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/vanta
+python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/gowarehouse-partners-api
 python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 ```
+
+The Partners API skill queries the current public OpenAPI document at `https://app.gowarehouse.ai/openapi/en/partners_v1.yml` and falls back to its bundled snapshot when offline. Refresh that snapshot from the canonical `gowarehouse-vanta` source whenever the public contract changes.
 
 Test the MCP connection in ChatGPT Developer mode before submitting a release. A successful OAuth login is required before testing live warehouse prompts.
 
@@ -37,7 +51,7 @@ Test the MCP connection in ChatGPT Developer mode before submitting a release. A
 This Git repository and the hosted MCP service are released independently:
 
 1. Deploy compatible MCP server changes to `https://mcp.gowarehouse.ai/mcp`.
-2. Update and validate plugin metadata and the bundled skill.
+2. Update and validate plugin metadata and the bundled skills.
 3. Test read and write workflows with a non-production review tenant.
 4. Create or update the plugin version in the OpenAI Plugin Submission Portal.
 5. Scan tools, submit for review, and publish the approved version.

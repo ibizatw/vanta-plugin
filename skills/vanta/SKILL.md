@@ -1,11 +1,13 @@
 ---
 name: vanta
-description: Use the Vanta GoWarehouse MCP for any request involving a warehouse, WMS, products, items, SKUs, barcodes, inventory, stock, batches, expiration dates, orders, shipments, tracking, inbound receiving, returns, RMA, stock movements, warehouse configuration, shipping methods, or GoWarehouse operating rules and documentation. Trigger on warehouse-related questions in Chinese or English—including 商品、品項、貨品、SKU、條碼、庫存、存貨、現貨、可用量、批號、效期、訂單、出貨、物流、追蹤碼、入庫、收貨、退貨、銷退、盤點、庫存異動、倉庫、倉儲、WMS—even when the user does not mention Vanta or GoWarehouse.
+description: "Use the Vanta GoWarehouse MCP for requests involving the user's live warehouse data or GoWarehouse operating documentation: products, SKUs, inventory, batches, orders, shipments, receiving, returns, stock movements, configuration, and warehouse workflows. Trigger on operational warehouse questions in Chinese or English—including 商品、品項、SKU、庫存、批號、效期、訂單、出貨、物流、入庫、收貨、退貨、盤點、庫存異動、倉庫、倉儲、WMS—even when Vanta is not named. Do not use for coding, reviewing, debugging, or explaining Partners API integrations; use $gowarehouse-partners-api instead."
 ---
 
 # Vanta
 
 Use the connected Vanta MCP as the source of truth for the user's live GoWarehouse data and operating documentation.
+
+For ERP, ecommerce, OMS, webhook, REST client, authentication, scope, pagination, or Partners API development work, use `$gowarehouse-partners-api` instead. Do not call live Vanta tools merely to answer an integration-development question.
 
 ## Route warehouse requests
 

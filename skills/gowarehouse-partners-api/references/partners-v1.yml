@@ -1,0 +1,4305 @@
+openapi: "3.0.3"
+
+info:
+  title: GoWarehouse Partners API
+  version: 1.0.0
+  description: |
+    API for merchants to integrate their own systems (ERP, e-commerce) with GoWarehouse WMS.
+
+    ## Authentication
+
+    All requests must include a Bearer token in the `Authorization` header:
+
+    ```
+    Authorization: Bearer gw_token_xxx
+    ```
+
+    Tokens are issued per-integration and scoped to a single merchant.
+    Each token carries a set of **scopes** that determine which endpoints it can access.
+
+    ## Data Structure Conventions
+
+    ### Request Body: flat, no wrapper
+
+    All `POST` / `PATCH` request bodies are **flat** — **no** `{ "product": {...} }` /
+    `{ "order": {...} }` resource wrappers. Line-item arrays (e.g. `items`) sit
+    inside the body alongside the other fields.
+
+    ```json
+    POST /orders
+    {
+      "name": "ORD-001",
+      "warehouse": "Taipei Warehouse",
+      "items": [{ "sku": "SKU-001", "quantity": 2 }]
+    }
+    ```
+
+    ### Numeric & Monetary Types
+
+    - **Integers** (`quantity`, `validity_days`, etc.) → JSON `number`.
+    - **Decimals / money / weight / dimensions** (`numeric` columns) → JSON
+      **`string`** (e.g. `"150.00"`) to preserve precision. Input accepts either
+      string or number; output is always a string.
+    - **Booleans** → JSON `boolean`.
+
+    ### Dates & Times
+
+    - `date` fields (e.g. `delivery_date`): `"YYYY-MM-DD"`.
+    - `datetime` / `timestamp` fields (e.g. `created_at`, `updated_at`): ISO 8601
+      in **UTC**, e.g. `"2026-04-27T10:30:00.000Z"`.
+    - Filter query parameters use the same format.
+
+    ### Null vs Empty String: clearing a field on PATCH
+
+    On `PATCH`:
+
+    | Input               | Semantics                                          |
+    |---------------------|----------------------------------------------------|
+    | Field omitted       | No change                                          |
+    | Field value `null`  | No change (equivalent to omission)                 |
+    | Field value `""`    | **Clear** (both FK and string columns → `null`)    |
+
+    To clear a field explicitly, send `""`. Sending `null` does **not** touch the
+    field. The `items` array is exempt — providing it always replaces the entire
+    line-item collection.
+
+    ## Pagination
+
+    List endpoints use **cursor-based pagination** inspired by the Shopify REST Admin API.
+
+    | Parameter   | Type    | Default | Description                                      |
+    |-------------|---------|---------|--------------------------------------------------|
+    | `page_size` | integer | 50      | Number of records per page (max 200).            |
+    | `since_id`  | string  | —       | Return the next page of records ordered after this cursor (older, smaller `id`). |
+
+    The response includes:
+    - `since_id` — cursor pointing to the last record in the current page.
+    - `has_more` — `true` if there are more records after this page.
+
+    To fetch the next page, pass the returned `since_id` as a query parameter.
+
+    ## Rate Limiting
+
+    The API enforces a two-tier limit per integration token:
+    - **180 requests per minute** (~3 req/s sustained)
+    - **10 requests per second** (burst protection)
+
+    When the limit is exceeded, the API responds with `429 Too Many Requests` and includes:
+    - `Retry-After` header (seconds until the limit resets).
+    - `X-RateLimit-Limit` header (the limit per window).
+    - `X-RateLimit-Remaining` header (`0` when throttled).
+
+    ## Error Handling
+
+    All error responses follow a consistent format:
+
+    ```json
+    {
+      "success": false,
+      "message": "error_code",
+      "interpolations": {}
+    }
+    ```
+
+    The `message` field contains a machine-readable error code (never a human-readable string).
+    Clients are responsible for mapping error codes to localized messages.
+
+    ### Common Error Codes
+
+    | HTTP Status | Error Code             | Description                                         |
+    |-------------|------------------------|-----------------------------------------------------|
+    | 401         | `missing_credentials`  | No `Authorization` header or token was provided.    |
+    | 401         | `invalid_token`        | The token does not match any active integration.    |
+    | 401         | `integration_inactive` | The integration exists but has been deactivated.    |
+    | 403         | `insufficient_scope`   | The token lacks the required scope for this action. |
+    | 403         | `ip_restricted`        | The source IP is not in this integration's IP allowlist. |
+    | 403         | `api_version_mismatch` | The token's bound API version does not match this endpoint's version. |
+    | 404         | `record_not_found`     | The requested resource does not exist or is not accessible. |
+    | 422         | `validation_failed`    | Input validation failed. See `errors` for details.  |
+    | 429         | `rate_limit_exceeded`  | Too many requests. Respect the `Retry-After` header.|
+
+servers:
+  - url: /api/partners/v1
+    description: Partners API v1 (relative path)
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Products
+    description: |
+      Manage products (SKUs) within the merchant's catalog.
+
+      **Required scopes:** `products:read` (GET), `products:write` (POST/PATCH/DELETE)
+  - name: Orders
+    description: |
+      Manage outbound orders.
+
+      **Required scopes:** `orders:read` (GET), `orders:write` (POST/PATCH/cancel)
+  - name: Inventories
+    description: |
+      Read-only access to inventory levels across warehouses.
+
+      **Required scope:** `inventory:read`
+  - name: Inbounds
+    description: |
+      Manage inbound receipts (inbound shipment notices).
+
+      **Required scopes:** `inbounds:read` (GET), `inbounds:write` (POST/PATCH/cancel)
+  - name: Shipments
+    description: |
+      Read-only access to shipments (outbound parcels / logistics tracking).
+
+      **Required scope:** `shipments:read`
+  - name: ReturnOrders
+    description: |
+      Read-only access to return orders.
+
+      **Required scope:** `return_orders:read`
+  - name: Webhooks
+    description: |
+      Manage webhook event subscriptions (event push).
+
+      **Required scope:** `webhooks:manage`
+
+paths:
+  # ---------------------------------------------------------------------------
+  # Products
+  # ---------------------------------------------------------------------------
+  /products:
+    get:
+      operationId: listProducts
+      tags: [Products]
+      summary: List products
+      description: |
+        Returns a paginated list of products belonging to the authenticated merchant.
+
+        **Required scope:** `products:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch ID lookup, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: sku
+          in: query
+          required: false
+          description: Filter by SKU (exact match).
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: false
+          description: Search by product name (partial match).
+          schema:
+            type: string
+        - name: barcode
+          in: query
+          required: false
+          description: Filter by barcode (exact match).
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          description: 'Filter by status. Allowed values: `active`, `inactive`.'
+          schema:
+            type: string
+            enum: [active, inactive]
+        - name: product_category
+          in: query
+          required: false
+          description: Filter by product category name, comma-separated names.
+          schema:
+            type: string
+        - name: brand
+          in: query
+          required: false
+          description: Filter by brand name, comma-separated names.
+          schema:
+            type: string
+        - name: created_at_min
+          in: query
+          required: false
+          description: Start of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: End of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Start of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: End of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: A paginated list of products.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createProduct
+      tags: [Products]
+      summary: Create a product
+      description: |
+        Creates a new product in the merchant's catalog.
+
+        **Required scope:** `products:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ProductInput"
+                - type: object
+                  required: [name, sku]
+            example:
+              name: "Organic Green Tea 500g"
+              sku: "TEA-GREEN-500"
+              barcode: "4710001001001"
+              product_category: "Beverages"
+              brand: "FineTea"
+              temperature: "ambient"
+              batch_management_required: true
+              box_weight: 12.5
+              box_quantity: 24
+              custom_attributes:
+                origin: "TW"
+      responses:
+        "200":
+          description: The created product.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "400":
+          description: |
+            Invalid parameter value or JSON type (e.g. `temperature` outside the enum,
+            or a string sent for an integer, number, or boolean field).
+            Error code: `invalid_parameter`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_parameter"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            The `product_category` or `brand` name could not be resolved (or does
+            not belong to the merchant). Error code: `record_not_found`;
+            `interpolations` identifies the failed parameter (`reference`), the
+            matched column (`field`), and the submitted value (`value`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "brand"
+                  field: "name"
+                  value: "FineTea"
+        "422":
+          description: |
+            Field validation failed. Error code: `create_failed`
+            (includes `errors.<field>`, e.g. a duplicate SKU appears as `errors.sku`).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ErrorResponse"
+                  - type: object
+                    properties:
+                      errors:
+                        type: object
+                        description: Field-level validation errors (key is the field name, value is an array of error detail objects).
+                        additionalProperties:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              message:
+                                type: string
+                              interpolations:
+                                type: object
+                                additionalProperties: true
+              example:
+                success: false
+                message: "create_failed"
+                errors:
+                  sku:
+                    - message: "taken"
+                      interpolations: {}
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /products/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getProduct
+      tags: [Products]
+      summary: Get a product
+      description: |
+        Returns a single product by ID.
+
+        **Required scope:** `products:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: The product detail.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateProduct
+      tags: [Products]
+      summary: Update a product
+      description: |
+        Updates an existing product. Only provided fields are changed.
+
+        **Required scope:** `products:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProductInput"
+      responses:
+        "200":
+          description: The updated product.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Product"
+        "400":
+          description: |
+            Invalid parameter value or JSON type (e.g. `temperature` outside the enum,
+            or a string sent for an integer, number, or boolean field).
+            Error code: `invalid_parameter`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_parameter"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            Field validation failed. Error code: `update_failed`
+            (includes `errors.<field>`, e.g. a duplicate SKU appears as `errors.sku`).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ErrorResponse"
+                  - type: object
+                    properties:
+                      errors:
+                        type: object
+                        description: Field-level validation errors (key is the field name, value is an array of error detail objects).
+                        additionalProperties:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              message:
+                                type: string
+                              interpolations:
+                                type: object
+                                additionalProperties: true
+              example:
+                success: false
+                message: "update_failed"
+                errors:
+                  sku:
+                    - message: "taken"
+                      interpolations: {}
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    delete:
+      operationId: deleteProduct
+      tags: [Products]
+      summary: Delete a product
+      description: |
+        Deletes a product from the merchant's catalog.
+
+        Only products that have not yet been referenced by any workflow can be
+        deleted. Once a product has inventory, order, inbound, bundle, or serial
+        number history, deletion is rejected (to avoid cascading away that history).
+
+        **Required scope:** `products:write`
+      responses:
+        "200":
+          description: Product deleted successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            The product is referenced by inventory / orders / inbounds / bundles /
+            serial numbers and cannot be deleted (`product_not_deletable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: product_not_deletable
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Orders
+  # ---------------------------------------------------------------------------
+  /orders:
+    get:
+      operationId: listOrders
+      tags: [Orders]
+      summary: List orders
+      description: |
+        Returns a paginated list of orders belonging to the authenticated merchant.
+        Supports filtering by status (multiple values allowed).
+
+        **Required scope:** `orders:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch ID lookup, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter by order status, comma-separated values.
+            Allowed values: `awaiting_payment`, `pending`, `allocated`, `out_of_stock`,
+            `partial_allocated`, `processing`, `shipped`, `partial_shipped`,
+            `canceled`, `draft`.
+            Example: `status=pending,processing`
+          schema:
+            type: string
+          example: "pending,processing"
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated names.
+          schema:
+            type: string
+        - name: sales_channel
+          in: query
+          required: false
+          description: Filter by sales channel name, comma-separated names.
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: false
+          description: Search by order number (partial match).
+          schema:
+            type: string
+        - name: receiver_name
+          in: query
+          required: false
+          description: Search by receiver name (partial match).
+          schema:
+            type: string
+        - name: created_at_min
+          in: query
+          required: false
+          description: Start of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: End of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Start of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: End of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: A paginated list of orders.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createOrder
+      tags: [Orders]
+      summary: Create an order
+      description: |
+        Creates a new outbound order with line items.
+        At least one item is required.
+
+        **Required scope:** `orders:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/OrderInput"
+                - type: object
+                  required: [items]
+                  properties:
+                    contact_address_code:
+                      type: string
+                      nullable: true
+                      description: |
+                        Saved contact-address code (**create only**; ignored on update).
+                        Resolves to a contact address pre-registered by the merchant and
+                        back-fills the receiver fields (`receiver_name` / `phone` /
+                        `country_code` / `state` / `city` / `district` / `postal_code` /
+                        `address`): only fields absent or blank in the request are filled;
+                        values provided inline win field by field.
+                        Returns 404 `contact_address_not_found` when the code
+                        cannot be resolved.
+                    items:
+                      type: array
+                      minItems: 1
+                      items:
+                        $ref: "#/components/schemas/OrderItemInput"
+            example:
+              name: "ORD-20260325-001"
+              receiver_name: "John Doe"
+              phone: "0912345678"
+              address: "123 Main St, Taipei"
+              warehouse: "Taipei Warehouse"
+              shipping_type: "TCAT"
+              sales_channel: "Web Store"
+              total_amount: "600.00"
+              currency: "TWD"
+              items:
+                - sku: "SKU-001"
+                  quantity: 2
+                  price: "150.00"
+                  inventory_type: "GOOD"
+                - sku: "SKU-002"
+                  quantity: 1
+                  price: "300.00"
+                  inventory_type: "GOOD"
+                  batch: "LOT-2026A"
+      responses:
+        "200":
+          description: The created order (returns the order ID).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+                            description: The ID of the newly created order.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            A warehouse, shipping type, sales channel, or item inventory type could
+            not be resolved (or does not belong to the merchant). Error code:
+            `record_not_found`; `interpolations` identifies the failed parameter
+            (`reference`), the matched column (`field`), and the submitted value
+            (`value`). Note that parameters match different columns: `warehouse` /
+            `sales_channel` match by name, `shipping_type` / `inventory_type` by code.
+            Also: when `contact_address_code` fails to resolve, the error code is
+            `contact_address_not_found`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "warehouse"
+                  field: "name"
+                  value: "A1"
+        "422":
+          description: |
+            Input validation failed. Possible error codes:
+            `empty_product` (`items` is empty, or all line items shrink away after SKU resolution),
+            `order_create_failed` (order field validation failed; includes `errors.<field>`).
+            If the merchant has strict mode enabled (`unknown_product_reject_order`),
+            an unresolvable SKU returns `sku_not_found_strict` instead.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                empty_product:
+                  summary: No valid line items
+                  value:
+                    success: false
+                    message: "empty_product"
+                order_create_failed:
+                  summary: Order field validation failed
+                  value:
+                    success: false
+                    message: "order_create_failed"
+                    errors:
+                      receiver_name:
+                        - message: "blank"
+                          interpolations: {}
+                sku_not_found_strict:
+                  summary: SKU unresolvable under strict mode
+                  value:
+                    success: false
+                    message: "sku_not_found_strict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /orders/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getOrder
+      tags: [Orders]
+      summary: Get an order
+      description: |
+        Returns a single order by ID, including its line items.
+
+        **Required scope:** `orders:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: The order detail.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateOrder
+      tags: [Orders]
+      summary: Update an order
+      description: |
+        Updates an existing order. The order must still be in an editable state
+        (e.g., `pending`). Orders that have progressed beyond the editable stage
+        will return a `403` with `order_not_editable`.
+
+        **Required scope:** `orders:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/OrderInput"
+                - type: object
+                  properties:
+                    items:
+                      type: array
+                      items:
+                        $ref: "#/components/schemas/OrderItemInput"
+                      description: |
+                        If provided, replaces the order's line items entirely.
+                        Omit this field to leave items unchanged.
+      responses:
+        "200":
+          description: The updated order (returns the order ID).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            Request denied. Possible error codes:
+            `insufficient_scope` (the token lacks the `orders:write` scope),
+            `order_not_editable` (the order is past its editable stage, e.g. it has
+            entered `processing`), `ip_restricted`, `api_version_mismatch`.
+            Note: `order_not_editable` is a state issue, not a missing scope — do not
+            mistake it for an authorization problem.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                insufficient_scope:
+                  summary: Missing required scope
+                  value:
+                    success: false
+                    message: "insufficient_scope"
+                order_not_editable:
+                  summary: Order is no longer editable
+                  value:
+                    success: false
+                    message: "order_not_editable"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /orders/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: cancelOrder
+      tags: [Orders]
+      summary: Cancel an order
+      description: |
+        Cancels an order. This action is irreversible.
+        An audit trail entry is created automatically.
+
+        **Required scope:** `orders:write`
+      responses:
+        "200":
+          description: Order cancelled successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            The order cannot be cancelled in its current state.
+            Error code: `invalid_order_status`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_order_status"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Inventories
+  # ---------------------------------------------------------------------------
+  /inventories:
+    get:
+      operationId: listInventories
+      tags: [Inventories]
+      summary: List inventories
+      description: |
+        Returns a paginated list of inventory records for the authenticated merchant.
+        Optionally filter by warehouse.
+
+        **Required scope:** `inventory:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch ID lookup, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: sku
+          in: query
+          required: false
+          description: Search by product SKU (partial match, joins product table).
+          schema:
+            type: string
+        - name: product_id
+          in: query
+          required: false
+          description: Filter by product ID, comma-separated UUIDs.
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated names.
+          schema:
+            type: string
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Start of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: End of updated_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: A paginated list of inventory records.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Inventory"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inventories/{product_id}:
+    parameters:
+      - name: product_id
+        in: path
+        required: true
+        description: The product UUID to retrieve inventory for.
+        schema:
+          type: string
+          format: uuid
+
+    get:
+      operationId: getProductInventory
+      tags: [Inventories]
+      summary: Get inventory for a product
+      description: |
+        Returns all inventory records for a specific product across all warehouses.
+        Unlike other detail endpoints, this returns an **array** since a product
+        can have inventory in multiple warehouses.
+
+        **Required scope:** `inventory:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Inventory records for the product.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Inventory"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Attribute Definitions (custom attribute schema, read-only)
+  # ---------------------------------------------------------------------------
+  /product_attribute_definitions:
+    get:
+      operationId: listProductAttributeDefinitions
+      tags: [Attribute Definitions]
+      summary: List product attribute definitions
+      description: |
+        Returns the merchant's product custom-attribute definitions (schema), used to
+        interpret and populate a Product's `custom_attributes`. Max 5 per merchant; not paginated.
+
+        **Required scope:** `products:read`
+      responses:
+        "200":
+          description: List of product attribute definitions.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/AttributeDefinition"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inventory_attribute_definitions:
+    get:
+      operationId: listInventoryAttributeDefinitions
+      tags: [Attribute Definitions]
+      summary: List inventory attribute definitions
+      description: |
+        Returns the merchant's inventory custom-attribute definitions (schema), used to
+        interpret and populate `custom_attributes` on Inventory and order items. Order item
+        `custom_attributes` are keyed against inventory attribute definitions, not product ones.
+        Max 5 per merchant; not paginated.
+
+        **Required scope:** `inventory:read`
+      responses:
+        "200":
+          description: List of inventory attribute definitions.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/AttributeDefinition"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Inbounds
+  # ---------------------------------------------------------------------------
+  /inbounds:
+    get:
+      operationId: listInbounds
+      tags: [Inbounds]
+      summary: List inbounds
+      description: |
+        Returns a paginated list of inbound receipts for the authenticated merchant,
+        including line items and receiving progress.
+
+        **Required scope:** `inbounds:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch ID lookup, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter by inbound status, comma-separated for multiple values.
+            Allowed values: `pending`, `receiving`, `received`, `putting_away`, `done`, `canceled`.
+          schema:
+            type: string
+          example: "pending,receiving"
+        - name: inbound_type
+          in: query
+          required: false
+          description: |
+            Filter by inbound type, comma-separated for multiple values.
+            Allowed values: `receiving`, `sales_return`, `inventory_import`, `production`, `stock_transfer`.
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated for multiple names.
+          schema:
+            type: string
+        - name: supplier
+          in: query
+          required: false
+          description: Filter by supplier name, comma-separated for multiple names.
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: false
+          description: Search by inbound name (partial match).
+          schema:
+            type: string
+        - name: eta_min
+          in: query
+          required: false
+          description: Earliest expected arrival date (`YYYY-MM-DD`).
+          schema:
+            type: string
+            format: date
+        - name: eta_max
+          in: query
+          required: false
+          description: Latest expected arrival date (`YYYY-MM-DD`).
+          schema:
+            type: string
+            format: date
+        - name: created_at_min
+          in: query
+          required: false
+          description: Earliest creation timestamp (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: Latest creation timestamp (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Earliest update timestamp (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Latest update timestamp (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Paginated list of inbounds.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Inbound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createInbound
+      tags: [Inbounds]
+      summary: Create inbound
+      description: |
+        Creates an inbound receipt (inbound shipment notice) with line items.
+        At least one item is required.
+
+        Inbounds created through this API are always regular receiving inbounds
+        (`inbound_type = receiving`) and start in `pending` status.
+
+        **Required scope:** `inbounds:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/InboundInput"
+                - type: object
+                  required: [name, eta, items]
+                  properties:
+                    items:
+                      type: array
+                      minItems: 1
+                      items:
+                        $ref: "#/components/schemas/InboundItemInput"
+            example:
+              name: "INB-20260610-001"
+              eta: "2026-06-17"
+              warehouse: "Taipei Warehouse"
+              supplier: "Tea Supplier Co."
+              note: "June replenishment"
+              items:
+                - sku: "TEA-500"
+                  quantity: 100
+                  inventory_type: "GOOD"
+                  batch: "B20260601"
+                  expiration_date: "2027-06-01"
+                - sku: "BEAN-1KG"
+                  quantity: 50
+                  inventory_type: "GOOD"
+      responses:
+        "200":
+          description: The created inbound (returns the inbound ID).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+                            description: ID of the newly created inbound.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            An item SKU, warehouse, supplier, or inventory type does not exist
+            (or does not belong to the merchant). The error code is always
+            `record_not_found`; `interpolations` identifies the failed parameter
+            (`reference`), the matched column (`field`), and the submitted value
+            (`value`): `warehouse` / `supplier` match by name, `inventory_type`
+            by code, and an unresolvable item SKU reports `reference: "product"`
+            (matched column `sku`). Note: a warehouse whose name exists but is
+            not bound to the merchant also returns the `warehouse` 404.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "product"
+                  field: "sku"
+                  value: "NO-SUCH-SKU"
+        "422":
+          description: |
+            Input validation failed. Error codes: `empty_product` (no items),
+            `inbound_create_failed` (field validation failed, see `errors`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inbounds/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getInbound
+      tags: [Inbounds]
+      summary: Get inbound
+      description: |
+        Returns a single inbound by ID, including line items and receiving progress
+        (scheduled, received, and putaway quantities per item), plus **the detail
+        and serial numbers of every receipt (receiving batch)** in `receipts`.
+
+        Split deliveries produce one receipt per batch; summing
+        `receipts[].items[]` by `inbound_item_id` reproduces the
+        `received_quantity` / `putaway_quantity` shown on `items[]`.
+
+        If you do not need the receiving detail, list the top-level fields you
+        want to **keep** in `?fields=` and `receipts` is skipped (`?fields=` is a
+        keep-list, not an exclude-list; any top-level field not listed is
+        omitted). For example `?fields=id,name,status,items`.
+
+        **Required scope:** `inbounds:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Inbound detail.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/InboundDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateInbound
+      tags: [Inbounds]
+      summary: Update inbound
+      description: |
+        Updates an existing inbound. The inbound must still be in `pending` status;
+        inbounds that have started receiving return `403` with the
+        `inbound_not_editable` error code.
+
+        When `items` is provided it **replaces all line items**: existing items are
+        removed and rebuilt from the provided list. Omit `items` to leave them unchanged.
+
+        **Required scope:** `inbounds:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/InboundInput"
+                - type: object
+                  properties:
+                    items:
+                      type: array
+                      items:
+                        $ref: "#/components/schemas/InboundItemInput"
+                      description: |
+                        When provided, fully replaces the inbound's line items.
+                        Omit this field to leave items unchanged.
+      responses:
+        "200":
+          description: The updated inbound (returns the inbound ID).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The token is missing the required scope, or the inbound is no longer
+            editable (`inbound_not_editable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "inbound_not_editable"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inbounds/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: cancelInbound
+      tags: [Inbounds]
+      summary: Cancel inbound
+      description: |
+        Cancels an inbound. Only inbounds in `pending` / `receiving` status that are
+        not system-generated (production, stock transfer, inventory import) can be
+        canceled. An audit history entry is created automatically.
+
+        **Required scope:** `inbounds:write`
+      responses:
+        "200":
+          description: The inbound was successfully canceled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            The inbound cannot be canceled in its current status.
+            Error code: `invalid_inbound_status`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_inbound_status"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Shipments
+  # ---------------------------------------------------------------------------
+  /shipments:
+    get:
+      operationId: listShipments
+      tags: [Shipments]
+      summary: List shipments
+      description: |
+        Returns a paginated list of shipments belonging to the authenticated merchant.
+        Shipments are created by the system during the outbound flow
+        (the Partners API does not create or modify them).
+
+        **Required scope:** `shipments:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch lookup by IDs, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter by shipment status, comma-separated values.
+            Allowed values: `waiting`, `print_error`, `shipped`, `in_transit`, `arrived_at_hub`,
+            `arrived_at_destination`, `received`, `returned`, `returned_to_sender`, `problem`.
+          schema:
+            type: string
+          example: "shipped,in_transit"
+        - name: tracking_number
+          in: query
+          required: false
+          description: Exact lookup by carrier tracking number (single value).
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated names.
+          schema:
+            type: string
+        - name: shipping_type
+          in: query
+          required: false
+          description: Filter by shipping type code, comma-separated codes.
+          schema:
+            type: string
+        - name: order
+          in: query
+          required: false
+          description: Filter by order name (exact match), comma-separated names.
+          schema:
+            type: string
+        - name: created_at_min
+          in: query
+          required: false
+          description: Created-at range start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: Created-at range end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Updated-at range start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Updated-at range end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Paginated list of shipments.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Shipment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /shipments/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getShipment
+      tags: [Shipments]
+      summary: Get a shipment
+      description: |
+        Returns a single shipment by ID.
+
+        **Required scope:** `shipments:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Shipment detail.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Shipment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Return Orders
+  # ---------------------------------------------------------------------------
+  /return_orders:
+    get:
+      operationId: listReturnOrders
+      tags: [ReturnOrders]
+      summary: List return orders
+      description: |
+        Returns a paginated list of return orders belonging to the authenticated
+        merchant (header fields only, without items). Use the detail endpoint
+        for line items.
+
+        **Required scope:** `return_orders:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch lookup by IDs, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter by return order status, comma-separated values.
+            Allowed values: `pending`, `partial_received`, `received`, `done`, `canceled`.
+          schema:
+            type: string
+          example: "pending,received"
+        - name: name
+          in: query
+          required: false
+          description: Search by return order name (partial match).
+          schema:
+            type: string
+        - name: order
+          in: query
+          required: false
+          description: Filter by source order name (exact match), comma-separated names.
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated names.
+          schema:
+            type: string
+        - name: created_at_min
+          in: query
+          required: false
+          description: Created-at range start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: Created-at range end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Updated-at range start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Updated-at range end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Paginated list of return orders.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ReturnOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /return_orders/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getReturnOrder
+      tags: [ReturnOrders]
+      summary: Get a return order
+      description: |
+        Returns a single return order by ID, including line items with
+        received quantities aggregated across all return receipts.
+        Also returns every return receipt (`return_receipts`) and the rolled-up
+        unplanned returned items (`unplanned_items`).
+
+        **Required scope:** `return_orders:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Return order detail (with items, return receipts and unplanned returned items).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/ReturnOrder"
+                          - type: object
+                            properties:
+                              items:
+                                type: array
+                                description: Return order line items.
+                                items:
+                                  $ref: "#/components/schemas/ReturnOrderItem"
+                              unplanned_items:
+                                type: array
+                                description: Rolled-up unplanned returned items (received but not on the return order). Returned by the detail endpoint only; not included in the list.
+                                items:
+                                  $ref: "#/components/schemas/ReturnOrderUnplannedItem"
+                              return_receipts:
+                                type: array
+                                description: Result of each return receiving session, ordered by receipt creation. Returned by the detail endpoint only; not included in the list.
+                                items:
+                                  $ref: "#/components/schemas/ReturnReceipt"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Webhooks
+  # ---------------------------------------------------------------------------
+  /webhooks:
+    get:
+      operationId: listWebhooks
+      tags: [Webhooks]
+      summary: List webhook subscriptions
+      description: |
+        Returns the webhook subscriptions for this integration.
+        An integration can have at most one webhook (1:1), so the list
+        contains at most one item.
+
+        **Required scope:** `webhooks:manage`
+      responses:
+        "200":
+          description: Webhook subscription list (at most one item).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Webhook"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createWebhook
+      tags: [Webhooks]
+      summary: Create a webhook subscription
+      description: |
+        Creates a webhook subscription. On success the **full `secret_key` is
+        returned, this one time only** — store it immediately.
+        If a webhook already exists for this integration, returns
+        `409 webhook_already_exists`.
+        `events` only accepts the currently available list (see `WebhookInput`);
+        otherwise returns `422 webhook_event_not_supported`.
+
+        **Required scope:** `webhooks:manage`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookInput"
+      responses:
+        "200":
+          description: The created webhook (with the full `secret_key`, this one time only).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/Webhook"
+                          - type: object
+                            properties:
+                              secret_key:
+                                type: string
+                                description: The full signing secret, present only in this response.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            A webhook subscription already exists for this integration (1:1 limit).
+            Error code: `webhook_already_exists`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "webhook_already_exists"
+        "422":
+          description: |
+            Input validation failed, or `events` contains events that are not
+            yet available for delivery.
+            Error codes: `validation_failed`, `webhook_event_not_supported`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "webhook_event_not_supported"
+                interpolations:
+                  events: "order.created"
+                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /webhooks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getWebhook
+      tags: [Webhooks]
+      summary: Get a webhook subscription
+      description: |
+        Returns a single webhook subscription by ID, including the masked
+        `secret_key` and the 10 most recent delivery records.
+
+        **Required scope:** `webhooks:manage`
+      responses:
+        "200":
+          description: Webhook detail (with masked secret and recent deliveries).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/WebhookDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateWebhook
+      tags: [Webhooks]
+      summary: Update a webhook subscription
+      description: |
+        Updates an existing webhook subscription; only provided fields are modified.
+        If `events` is provided it fully replaces the subscribed list, and only
+        the currently available events are accepted; otherwise returns
+        `422 webhook_event_not_supported`.
+
+        **Required scope:** `webhooks:manage`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookInput"
+      responses:
+        "200":
+          description: The updated webhook.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Webhook"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            Input validation failed, or `events` contains events that are not
+            yet available for delivery.
+            Error codes: `validation_failed`, `webhook_event_not_supported`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "webhook_event_not_supported"
+                interpolations:
+                  events: "order.created"
+                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    delete:
+      operationId: deleteWebhook
+      tags: [Webhooks]
+      summary: Delete a webhook subscription
+      description: |
+        Deletes the webhook subscription. Delivery records are deleted along with it.
+
+        **Required scope:** `webhooks:manage`
+      responses:
+        "200":
+          description: Webhook deleted successfully.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /webhooks/{id}/regenerate_secret:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: regenerateWebhookSecret
+      tags: [Webhooks]
+      summary: Regenerate the signing secret
+      description: |
+        Regenerates the `secret_key`. The old key becomes **invalid immediately**;
+        the new key's full value is returned only once in this response —
+        update your receiver configuration right away.
+
+        **Required scope:** `webhooks:manage`
+      responses:
+        "200":
+          description: The new full `secret_key` (this one time only).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          secret_key:
+                            type: string
+                            description: The new full signing secret, present only in this response.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /webhooks/{id}/test:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: testWebhook
+      tags: [Webhooks]
+      summary: Send a test event
+      description: |
+        **Synchronously** delivers a `webhook.test` event to the subscribed URL
+        and returns the delivery result, useful for verifying the receiver and
+        signature implementation.
+
+        **Required scope:** `webhooks:manage`
+      responses:
+        "200":
+          description: Test delivery result (returned synchronously).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          delivery_id:
+                            type: string
+                            format: uuid
+                            description: Delivery record ID.
+                          status:
+                            type: string
+                            description: Delivery result status.
+                            enum: [success, failed]
+                          response_status:
+                            type: integer
+                            nullable: true
+                            description: HTTP status code returned by the receiver.
+                          duration_ms:
+                            type: number
+                            nullable: true
+                            description: Delivery duration in milliseconds.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+# =============================================================================
+# Components
+# =============================================================================
+components:
+  # ---------------------------------------------------------------------------
+  # Security Schemes
+  # ---------------------------------------------------------------------------
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Integration access token. Obtain one from the GoWarehouse admin panel
+        under Settings > Integrations.
+
+        Example: `Authorization: Bearer gw_token_xxx`
+
+  # ---------------------------------------------------------------------------
+  # Parameters
+  # ---------------------------------------------------------------------------
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      description: The resource UUID.
+      schema:
+        type: string
+        format: uuid
+
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      description: Number of records to return per page. Min 1, max 200, default 50.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+
+    SinceId:
+      name: since_id
+      in: query
+      required: false
+      description: |
+        Cursor for pagination. Pass the `since_id` value from the previous response
+        to fetch the next page of results. Lists are sorted by `id` descending
+        (newest first), so the next page returns records ordered after this cursor
+        (older, smaller `id`).
+      schema:
+        type: string
+
+    Fields:
+      name: fields
+      in: query
+      required: false
+      description: |
+        Sparse fieldset: comma-separated list of **top-level** field names to keep,
+        returning only the selected fields to shrink the payload (e.g. `fields=id,sku,name`).
+        Only top-level fields are filtered; nested structures (such as `items` or
+        `custom_attributes` sub-keys) are not traversed. When dot notation is given
+        (e.g. `items.id`), only the top-level key (`items`) is taken and the whole
+        nested object is kept intact. Omit to return all fields. Applies to both list
+        and single-resource endpoints.
+      schema:
+        type: string
+      example: "id,sku,name"
+
+  # ---------------------------------------------------------------------------
+  # Reusable Responses
+  # ---------------------------------------------------------------------------
+  responses:
+    Unauthorized:
+      description: |
+        Authentication failed. Possible error codes:
+        `missing_credentials`, `invalid_token`, `integration_inactive`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            missing_credentials:
+              summary: No token provided
+              value:
+                success: false
+                message: "missing_credentials"
+            invalid_token:
+              summary: Token not recognized
+              value:
+                success: false
+                message: "invalid_token"
+            integration_inactive:
+              summary: Integration deactivated
+              value:
+                success: false
+                message: "integration_inactive"
+
+    Forbidden:
+      description: |
+        Request denied. Possible error codes:
+        `insufficient_scope` (the token lacks the required scope for this operation),
+        `ip_restricted` (the source IP is not in this integration's IP allowlist),
+        `api_version_mismatch` (the token's bound API version does not match this endpoint's version).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            insufficient_scope:
+              summary: Missing required scope
+              value:
+                success: false
+                message: "insufficient_scope"
+            ip_restricted:
+              summary: Source IP blocked by allowlist
+              value:
+                success: false
+                message: "ip_restricted"
+                interpolations:
+                  ip: "203.0.113.10"
+            api_version_mismatch:
+              summary: API version mismatch
+              value:
+                success: false
+                message: "api_version_mismatch"
+                interpolations:
+                  api_version: "v2"
+
+    NotFound:
+      description: |
+        The requested resource does not exist or is not accessible
+        by the authenticated merchant. Error code: `record_not_found`.
+
+        When the 404 comes from resolving a human-readable reference parameter
+        (such as `warehouse`, `shipping_type`, `sales_channel`, `inventory_type`,
+        `supplier`, `product_category`, or `brand`), the response includes
+        `interpolations` identifying the failed parameter (`reference`), the
+        matched column (`field`), and the submitted value (`value`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            resource_not_found:
+              summary: Resource ID does not exist
+              value:
+                success: false
+                message: "record_not_found"
+            reference_not_found:
+              summary: Reference parameter failed to resolve (with interpolations diagnostics)
+              value:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "warehouse"
+                  field: "name"
+                  value: "A1"
+
+    UnprocessableEntity:
+      description: |
+        The request cannot be processed by business logic (e.g. status not allowed,
+        insufficient shelf inventory). The error code is a machine-readable string
+        (such as `invalid_operation`, `insufficient_inventory`, `invalid_parameter`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: "invalid_operation"
+
+    ValidationError:
+      description: |
+        Input validation failed. The `errors` object contains per-field details.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/ErrorResponse"
+              - type: object
+                properties:
+                  errors:
+                    type: object
+                    description: |
+                      Field-level validation errors. Keys are field names,
+                      values are arrays of error detail objects.
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          message:
+                            type: string
+                            description: Machine-readable validation error type (e.g., `blank`, `taken`, `too_long`).
+                          interpolations:
+                            type: object
+                            description: 'Context values for the error (e.g., `{ "count": 255 }` for `too_long`).'
+                            additionalProperties: true
+          example:
+            success: false
+            message: "validation_failed"
+            errors:
+              sku:
+                - message: "taken"
+                  interpolations: {}
+              name:
+                - message: "blank"
+                  interpolations: {}
+
+    RateLimited:
+      description: |
+        Too many requests. The client should wait and retry after the
+        duration specified in the `Retry-After` header.
+      headers:
+        Retry-After:
+          description: Seconds until the rate limit window resets.
+          schema:
+            type: integer
+        X-RateLimit-Limit:
+          description: The maximum number of requests allowed per window.
+          schema:
+            type: integer
+        X-RateLimit-Remaining:
+          description: The number of requests remaining in the current window.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: "rate_limit_exceeded"
+
+  # ---------------------------------------------------------------------------
+  # Schemas
+  # ---------------------------------------------------------------------------
+  schemas:
+    # -- Envelope schemas --
+
+    SuccessResponse:
+      type: object
+      description: Standard success envelope returned by all endpoints.
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        message:
+          type: string
+          description: Empty string on success.
+          example: ""
+        data:
+          description: The response payload (object or array depending on endpoint).
+        since_id:
+          type: string
+          nullable: true
+          description: Cursor pointing to the last record (for paginated list responses).
+        has_more:
+          type: boolean
+          description: Whether more records exist beyond the current page (list responses only).
+
+    ErrorResponse:
+      type: object
+      description: Standard error envelope returned by all endpoints on failure.
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          enum: [false]
+        message:
+          type: string
+          description: Machine-readable error code (e.g., `invalid_token`, `validation_failed`).
+        interpolations:
+          type: object
+          additionalProperties: true
+          description: Key-value pairs providing context for the error code.
+
+    # -- Resource schemas --
+
+    Product:
+      type: object
+      description: A product (SKU) in the merchant's catalog.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        name:
+          type: string
+          description: Product display name.
+          example: "Organic Green Tea 500g"
+        sku:
+          type: string
+          description: Stock Keeping Unit code. Must be unique within the merchant.
+          example: "TEA-GREEN-500"
+        barcode:
+          type: string
+          nullable: true
+          description: Barcode (EAN/UPC/JAN).
+          example: "4901234567890"
+        product_category_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Associated product category ID.
+        brand_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Associated brand ID.
+        temperature:
+          type: string
+          nullable: true
+          description: Storage temperature requirement.
+          enum: [ambient, controlled, refrigerated, frozen, air_conditioned]
+        validity_days:
+          type: integer
+          nullable: true
+          description: Shelf life in days.
+        oversea_imported:
+          type: boolean
+          description: Whether the product is imported from overseas.
+        batch_management_required:
+          type: boolean
+          description: Whether batch/lot tracking is required.
+        manufacturing_date_required:
+          type: boolean
+          description: Whether manufacturing date must be recorded.
+        box_length:
+          type: number
+          format: float
+          nullable: true
+          description: Box length (cm).
+        box_width:
+          type: number
+          format: float
+          nullable: true
+          description: Box width (cm).
+        box_height:
+          type: number
+          format: float
+          nullable: true
+          description: Box height (cm).
+        box_weight:
+          type: number
+          format: float
+          nullable: true
+          description: Box weight (kg).
+        pallet_quantity:
+          type: integer
+          nullable: true
+          description: Number of boxes per pallet.
+        box_quantity:
+          type: integer
+          nullable: true
+          description: Number of units per box.
+        length:
+          type: number
+          format: float
+          nullable: true
+          description: Unit length (cm).
+        width:
+          type: number
+          format: float
+          nullable: true
+          description: Unit width (cm).
+        height:
+          type: number
+          format: float
+          nullable: true
+          description: Unit height (cm).
+        weight:
+          type: number
+          format: float
+          nullable: true
+          description: Unit weight (kg).
+        small_unit_name:
+          type: string
+          nullable: true
+          description: Smallest unit name.
+        mid_unit_name:
+          type: string
+          nullable: true
+          description: Mid unit name.
+        large_unit_name:
+          type: string
+          nullable: true
+          description: Large unit name.
+        mid_unit_barcode:
+          type: string
+          nullable: true
+          description: Mid unit barcode.
+        large_unit_barcode:
+          type: string
+          nullable: true
+          description: Large unit barcode.
+        small_quantity_per_mid_unit:
+          type: integer
+          nullable: true
+          description: Number of smallest units per mid unit.
+        large_unit_per_layer:
+          type: integer
+          nullable: true
+          description: Large units per layer.
+        layers_per_pallet:
+          type: integer
+          nullable: true
+          description: Layers per pallet.
+        required_serial_numbers_count:
+          type: integer
+          nullable: true
+          description: Number of serial numbers required.
+        serial_number_pattern:
+          type: string
+          nullable: true
+          description: Serial number pattern template.
+        box_serial_number_delimiter:
+          type: string
+          nullable: true
+          description: Box serial number delimiter.
+        ec_stock_push_enabled:
+          type: boolean
+          description: Whether EC stock push is enabled.
+        customs_declare_product_title:
+          type: string
+          nullable: true
+          description: Customs declaration product title.
+        manufacturer_country:
+          type: string
+          nullable: true
+          description: Country of manufacture.
+        hs_code:
+          type: string
+          nullable: true
+          description: HS code (customs tariff).
+        material:
+          type: string
+          nullable: true
+          description: Material.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Custom key-value attributes.
+        note:
+          type: string
+          nullable: true
+          description: Free-text notes.
+        activated:
+          type: boolean
+          description: Whether the product is active.
+          default: true
+        photo_url:
+          type: string
+          nullable: true
+          description: Signed URL of the product photo (short-lived, ~2 hours); null when no photo. Output only.
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the product was created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the product was last updated.
+
+    ProductInput:
+      type: object
+      description: Fields accepted when creating or updating a product.
+      properties:
+        name:
+          type: string
+          description: Product display name.
+          example: "Organic Green Tea 500g"
+        sku:
+          type: string
+          description: Stock Keeping Unit code. Must be unique within the merchant.
+          example: "TEA-GREEN-500"
+        barcode:
+          type: string
+          nullable: true
+          description: Barcode (EAN/UPC/JAN).
+        product_category:
+          type: string
+          nullable: true
+          description: Product category name.
+        brand:
+          type: string
+          nullable: true
+          description: Brand name.
+        temperature:
+          type: string
+          nullable: true
+          enum: [ambient, controlled, refrigerated, frozen, air_conditioned]
+          description: Temperature zone. Values outside the enum return 400 `invalid_parameter`.
+        validity_days:
+          type: integer
+          nullable: true
+        oversea_imported:
+          type: boolean
+        batch_management_required:
+          type: boolean
+        manufacturing_date_required:
+          type: boolean
+        box_length:
+          type: number
+          format: float
+          nullable: true
+        box_width:
+          type: number
+          format: float
+          nullable: true
+        box_height:
+          type: number
+          format: float
+          nullable: true
+        box_weight:
+          type: number
+          format: float
+          nullable: true
+        pallet_quantity:
+          type: integer
+          nullable: true
+        box_quantity:
+          type: integer
+          nullable: true
+        length:
+          type: number
+          format: float
+          nullable: true
+        width:
+          type: number
+          format: float
+          nullable: true
+        height:
+          type: number
+          format: float
+          nullable: true
+        weight:
+          type: number
+          format: float
+          nullable: true
+        small_unit_name:
+          type: string
+          nullable: true
+        mid_unit_name:
+          type: string
+          nullable: true
+        large_unit_name:
+          type: string
+          nullable: true
+        mid_unit_barcode:
+          type: string
+          nullable: true
+        large_unit_barcode:
+          type: string
+          nullable: true
+        small_quantity_per_mid_unit:
+          type: integer
+          nullable: true
+        large_unit_per_layer:
+          type: integer
+          nullable: true
+        layers_per_pallet:
+          type: integer
+          nullable: true
+        required_serial_numbers_count:
+          type: integer
+          nullable: true
+        serial_number_pattern:
+          type: string
+          nullable: true
+        box_serial_number_delimiter:
+          type: string
+          nullable: true
+        ec_stock_push_enabled:
+          type: boolean
+        customs_declare_product_title:
+          type: string
+          nullable: true
+        manufacturer_country:
+          type: string
+          nullable: true
+        hs_code:
+          type: string
+          nullable: true
+        material:
+          type: string
+          nullable: true
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: |
+            Product custom attributes. Keys must be attribute names returned by
+            `GET /product_attribute_definitions`, validated **strictly** (unlike
+            the loose validation on order line items):
+
+            - Undefined keys → 422 with `undefined_attribute` under
+              `errors.custom_attributes`
+            - Missing a required attribute → 422 `attribute_required`
+            - Failing the number / date / select / boolean type check → 422
+              (`attribute_must_be_number` / `attribute_must_be_date` /
+              `attribute_invalid_option` / `attribute_must_be_boolean`)
+          example:
+            origin: "TW"
+        note:
+          type: string
+          nullable: true
+        activated:
+          type: boolean
+        photo:
+          type: object
+          nullable: true
+          description: |
+            Product photo upload (create / update input only). `url` accepts ONLY a base64 data URL
+            (`data:image/png;base64,...`) to add or replace the photo; **plain image links are not
+            supported** — an http(s) URL or unparseable base64 returns 422. null or empty string
+            clears the photo; to keep the existing photo, omit the photo field. To read, see the
+            output field `photo_url`.
+          properties:
+            url:
+              type: string
+              description: base64 data URL (add/replace); empty string clears. Plain image links are not accepted.
+
+    Order:
+      type: object
+      description: An outbound order.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "660e8400-e29b-41d4-a716-446655440001"
+        name:
+          type: string
+          description: Order number or reference code.
+          example: "ORD-20260325-001"
+        status:
+          type: string
+          description: Current order status.
+          enum:
+            - awaiting_payment
+            - pending
+            - allocated
+            - out_of_stock
+            - partial_allocated
+            - processing
+            - shipped
+            - partial_shipped
+            - canceled
+            - draft
+          example: "pending"
+        receiver_name:
+          type: string
+          description: Recipient's name.
+          example: "John Doe"
+        phone:
+          type: string
+          description: Recipient's phone number.
+          example: "0912345678"
+        country_code:
+          type: string
+          nullable: true
+          description: Country code (uppercase ISO 3166-1 alpha-2). See `OrderInput.country_code` for the supported list.
+        postal_code:
+          type: string
+          nullable: true
+          description: Postal/ZIP code.
+        city:
+          type: string
+          nullable: true
+          description: City.
+        district:
+          type: string
+          nullable: true
+          description: District or area.
+        state:
+          type: string
+          nullable: true
+          description: State or province.
+        address:
+          type: string
+          description: Full delivery address.
+          example: "123 Main St, Taipei"
+        warehouse_id:
+          type: string
+          format: uuid
+          description: The warehouse from which this order will be fulfilled.
+        shipping_type_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Shipping method/carrier.
+        sales_channel_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Sales channel this order originated from.
+        ec_account_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: E-commerce account associated with this order.
+        convenience_store_code:
+          type: string
+          format: uuid
+          nullable: true
+          description: Pickup store code(for convenience store delivery).
+        total_amount:
+          type: string
+          nullable: true
+          description: Total order amount (string to preserve decimal precision, e.g. `"1500.00"`).
+          example: "1500.00"
+        currency:
+          type: string
+          nullable: true
+          description: Currency code (e.g., `TWD`, `USD`).
+        email:
+          type: string
+          nullable: true
+          description: Recipient's email address.
+        extra_name:
+          type: string
+          nullable: true
+          description: Additional name field.
+        delivery_with_pickup:
+          type: boolean
+          nullable: true
+          description: Whether delivery includes a pickup option.
+        cod_amount:
+          type: string
+          nullable: true
+          description: COD amount (as string for decimal precision).
+          example: "150.00"
+        urgent:
+          type: boolean
+          nullable: true
+          description: Whether this order is flagged as urgent.
+        delivery_date:
+          type: string
+          format: date
+          nullable: true
+          description: Requested delivery date.
+        delivery_time:
+          type: string
+          nullable: true
+          description: 'Requested delivery time window. Allowed values: `AM` (morning), `PM` (afternoon).'
+          enum: [AM, PM]
+        scheduled_shipping_date:
+          type: string
+          format: date
+          nullable: true
+          description: Planned shipping date.
+        note:
+          type: string
+          nullable: true
+          description: Free-text notes.
+        shipping_fee:
+          type: string
+          nullable: true
+          description: Shipping fee (output-only).
+        shipped_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Shipped timestamp (output-only).
+        placed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Order placed timestamp (output-only).
+        expected_ship_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expected ship date (output-only).
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the order was created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the order was last updated.
+        items:
+          type: array
+          description: Order line items (not included in index lists; included in show and webhook payloads).
+          items:
+            $ref: "#/components/schemas/OrderItem"
+
+    OrderInput:
+      type: object
+      description: Fields accepted when creating or updating an order.
+      properties:
+        name:
+          type: string
+          description: Order number or reference code.
+        receiver_name:
+          type: string
+          description: Recipient's name.
+        phone:
+          type: string
+          description: Recipient's phone number.
+        country_code:
+          type: string
+          nullable: true
+          description: |
+            Country code (ISO 3166-1 alpha-2, uppercase, case-sensitive). Only the supported
+            values listed below are accepted; anything else (including lowercase) fails
+            validation with `422`.
+          enum: [TW, CN, HK, MO, JP, KR, SG, MY, TH, VN, PH, ID,
+                 US, CA, GB, AU, NZ, FR, DE, IT, ES, NL, BE, CH, AT,
+                 SE, "NO", DK, FI, PL, CZ, RU, BR, MX, AR, CL, IN,
+                 AE, SA, IL, TR, ZA, EG]
+        postal_code:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        district:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        address:
+          type: string
+          description: Full delivery address.
+        warehouse:
+          type: string
+          description: Warehouse name.
+        shipping_type:
+          type: string
+          nullable: true
+          description: Shipping type code.
+        sales_channel:
+          type: string
+          nullable: true
+          description: Sales channel name.
+        convenience_store_code:
+          type: string
+          nullable: true
+          description: Convenience Store Code
+        total_amount:
+          type: string
+          nullable: true
+          description: Total order amount (string).
+          example: "1500.00"
+        currency:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        extra_name:
+          type: string
+          nullable: true
+        delivery_with_pickup:
+          type: boolean
+          nullable: true
+        cod_amount:
+          type: string
+          nullable: true
+        urgent:
+          type: boolean
+          nullable: true
+        delivery_date:
+          type: string
+          format: date
+          nullable: true
+        delivery_time:
+          type: string
+          nullable: true
+          description: 'Requested delivery time window. Allowed values: `AM` (morning), `PM` (afternoon); any other value returns `400 invalid_parameter`.'
+          enum: [AM, PM]
+        scheduled_shipping_date:
+          type: string
+          format: date
+          nullable: true
+        note:
+          type: string
+          nullable: true
+
+    OrderItemInput:
+      type: object
+      description: |
+        A line item when creating or updating an order.
+
+        **Inventory-matching fields**: `batch`, `expiration_date`, `manufacturing_date` and
+        `custom_attributes` (together with the required `inventory_type`) determine which
+        inventory is allowed to fulfil this line. They all follow the same rules:
+        - **Value given → exact match**: only inventory whose field value is exactly the
+          same can be allocated; if none exists the line goes out of stock — the system
+          never falls back to other inventory.
+        - **Not specified (omitted / null / empty string — all equivalent) → depends on
+          the fulfillment lot policy configured on the merchant or sales channel**:
+          - `flexible` (default): no constraint; the system picks inventory automatically
+            (FEFO by expiration → FIFO by manufacturing date → FIFO by inbound time).
+          - `strict`: only inventory where that field is equally unmarked can be allocated.
+
+        For reconciliation IDs, notes, prices and other data that should NOT restrict
+        which inventory ships, use `identifier` / `note` / `price` instead of the
+        matching fields above — otherwise the line goes out of stock because no
+        inventory matches exactly.
+      required: [sku, quantity, inventory_type]
+      properties:
+        sku:
+          type: string
+          description: |
+            Product SKU to add to the order.
+            If the SKU cannot be found in this merchant's catalog, the default behavior
+            is to silently create an UnknownProduct: the line item's `product_id` is null
+            and the order is still created successfully. Only when the merchant has strict
+            mode enabled (`unknown_product_reject_order`) does this instead return
+            `422 sku_not_found_strict` and reject the whole order.
+          example: "TEA-GREEN-500"
+        inventory_type:
+          type: string
+          description: |
+            Inventory type code (e.g., normal, damaged, expired). Required.
+            Must be an inventory type code that exists in the organization;
+            omitting it, or sending null or an empty string, causes the line item to
+            fail validation with `422`.
+            Also a hard inventory-matching constraint: only inventory of this type is
+            allocated (plus the sales channel's secondary inventory type, if configured).
+          example: "GOOD"
+        quantity:
+          type: integer
+          minimum: 1
+          description: Number of units.
+          example: 2
+        batch:
+          type: string
+          nullable: true
+          description: |
+            Batch/lot number. **Inventory-matching field.** Value given → only
+            inventory with exactly this batch is allocated. Special value
+            `NO_BATCH` → only inventory WITHOUT a batch. Not specified →
+            `flexible`: no constraint (system picks automatically); `strict`:
+            only batch-less inventory.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: |
+            Expiration date. **Inventory-matching field.** Value given → hard
+            constraint: only inventory with **exactly** this expiration date is
+            allocated (out of stock if insufficient). Not specified → filtered by
+            the merchant's / channel's acceptable-expiration rules, then picked
+            FEFO (first-expired, first-out).
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: |
+            Manufacturing date. **Inventory-matching field.** Value given → only
+            inventory with exactly this manufacturing date. Not specified →
+            `flexible`: no constraint; `strict`: only inventory without a
+            manufacturing date.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: |
+            **Inventory-attribute matching criteria** for the line item
+            (**inventory-matching field**) — not a free-form notes field.
+            Keys must be attribute names returned by
+            `GET /inventory_attribute_definitions`.
+
+            Every key with a non-blank value becomes an exact-match allocation
+            constraint: only inventory whose `custom_attributes` carry exactly
+            that value for the key can be allocated to ship this item.
+            Undefined keys are rejected (422 `undefined_attribute`); defined keys
+            are type-checked (number / date / select / boolean mismatches return
+            422). Do not stuff notes, prices, or other free-form data in here
+            (use `note` / `identifier` / `price` instead).
+
+            A null / empty-string value is equivalent to omitting the key
+            (required is not enforced). For defined keys you did not specify:
+            `flexible` places no constraint; `strict` only allocates inventory
+            where the key is equally unmarked.
+          example:
+            vintage: "2024"
+            origin: "TW"
+        price:
+          type: string
+          nullable: true
+          description: Unit price (as string for decimal precision).
+          example: "150.00"
+        original_price:
+          type: string
+          nullable: true
+          description: Original unit price before discounts.
+        cost:
+          type: string
+          nullable: true
+          description: Unit cost.
+        identifier:
+          type: string
+          nullable: true
+          description: |
+            Line-level correlation key.
+            When integrating with an ERP / OMS / e-commerce platform, send
+            **your own document's line number or line ID** (e.g., the ERP sales
+            order line no., the platform's line item ID) so you can later match
+            the line items GoWarehouse returns one-to-one against your system.
+            GoWarehouse does not interpret this value, does not enforce
+            uniqueness, and it **never affects inventory matching** — it is
+            stored as-is and echoed back in order queries and in
+            `order.shipped` / `order.cancelled` webhook items.
+            When the same SKU is split across multiple lines (different batches /
+            prices), `sku` alone cannot disambiguate — strongly recommended for
+            ERP integrations.
+            When a bundle / flexible product is expanded into multiple line
+            items, every expanded item inherits the original line's identifier.
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+        internal_note:
+          type: string
+          nullable: true
+          description: Internal note (not shown to customer).
+
+    OrderItem:
+      type: object
+      description: A line item in an order response.
+      properties:
+        sku:
+          type: string
+          nullable: true
+          description: Product SKU. Null under the unknown-product flow.
+        product_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Product UUID. Null under the unknown-product flow.
+        quantity:
+          type: integer
+          description: Number of units ordered.
+        inventory_type:
+          type: string
+          nullable: true
+          description: Inventory type code.
+        inventory_status:
+          type: string
+          nullable: true
+          description: Line allocation/shipment status.
+          enum:
+            - pending
+            - allocated
+            - partial_allocated
+            - out_of_stock
+            - partial_shipped
+            - shipped
+            - non_inventoried
+            - canceled
+        shipped_quantity:
+          type: integer
+          description: Number of units actually shipped. May be less than quantity on short picks / partial shipments; reconcile `order.shipped` events against this field.
+        price:
+          type: string
+          nullable: true
+          description: Unit price.
+        original_price:
+          type: string
+          nullable: true
+          description: Original price before discount.
+        cost:
+          type: string
+          nullable: true
+          description: Unit cost.
+        batch:
+          type: string
+          nullable: true
+          description: Batch number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        identifier:
+          type: string
+          nullable: true
+          description: Line-level correlation key for external systems. Echoed back exactly as sent in `items[].identifier` when the order was created (never generated by GoWarehouse); use it to match line items back to the line number / ID in your ERP or other external system.
+        note:
+          type: string
+          nullable: true
+          description: Line note.
+        internal_note:
+          type: string
+          nullable: true
+          description: Internal note (not shown to customers).
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Custom key-value attributes.
+
+    AttributeDefinition:
+      type: object
+      description: |
+        Merchant custom-attribute definition (schema). Shared shape for
+        product_attribute_definitions and inventory_attribute_definitions; `name` is the
+        key used in custom_attributes.
+      properties:
+        name:
+          type: string
+          description: Attribute key (the custom_attributes key); lowercase alphanumerics and underscore.
+          example: "color"
+        label:
+          type: string
+          description: Display label.
+          example: "Color"
+        data_type:
+          type: string
+          enum: [text, number, date, select, boolean]
+          description: Value type.
+          example: "text"
+        required:
+          type: boolean
+          description: |
+            Whether the attribute is required. Note: required inventory attributes are only
+            enforced at inbound receiving, not at order placement or product save.
+          example: false
+        options:
+          type: array
+          items:
+            type: string
+          description: Allowed values when data_type is select; empty array otherwise.
+          example: ["S", "M", "L"]
+        position:
+          type: integer
+          description: Display order.
+          example: 1
+
+    Inventory:
+      type: object
+      description: Inventory level for a product at a specific warehouse.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier of the inventory record.
+          example: "770e8400-e29b-41d4-a716-446655440002"
+        product_id:
+          type: string
+          format: uuid
+          description: The product this inventory belongs to.
+        warehouse_id:
+          type: string
+          format: uuid
+          description: The warehouse where this inventory is held.
+        available_quantity:
+          type: integer
+          description: |
+            Available quantity = pickable stock − allocated − held.
+            This is the quantity that is actually sellable when taking orders;
+            it is always less than or equal to `on_hand_quantity`.
+          example: 120
+        on_hand_quantity:
+          type: integer
+          description: |
+            Total physical on-hand quantity (sum across all shelf locations),
+            before deducting allocated / held. The difference from `available_quantity`
+            is the amount already committed to fulfillments or reserved.
+          example: 150
+        allocated_quantity:
+          type: integer
+          description: Quantity hard-allocated to fulfillments.
+          example: 20
+        held_quantity:
+          type: integer
+          description: Quantity frozen / reserved.
+          example: 10
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the inventory record was created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the inventory record was last updated.
+
+    Inbound:
+      type: object
+      description: Inbound receipt (inbound shipment notice) with line items and receiving progress.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "880e8400-e29b-41d4-a716-446655440003"
+        name:
+          type: string
+          description: Inbound name or reference code.
+          example: "INB-20260610-001"
+        barcode:
+          type: string
+          nullable: true
+          description: Inbound barcode.
+        status:
+          type: string
+          description: Current inbound status.
+          enum:
+            - pending
+            - receiving
+            - received
+            - putting_away
+            - done
+            - canceled
+          example: "pending"
+        inbound_type:
+          type: string
+          description: Inbound type. Inbounds created through this API are always `receiving`.
+          enum:
+            - receiving
+            - sales_return
+            - inventory_import
+            - production
+            - stock_transfer
+          example: "receiving"
+        eta:
+          type: string
+          format: date
+          nullable: true
+          description: Expected arrival date.
+          example: "2026-06-17"
+        extra_name:
+          type: string
+          nullable: true
+          description: Additional name field.
+        note:
+          type: string
+          nullable: true
+          description: Free-form note.
+        warehouse_id:
+          type: string
+          format: uuid
+          description: Receiving warehouse.
+        warehouse:
+          type: string
+          description: Receiving warehouse name.
+          example: "Taipei Warehouse"
+        supplier:
+          type: string
+          nullable: true
+          description: Supplier name.
+        received_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp when receiving was completed.
+        putaway_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp when putaway was completed.
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the inbound was created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the inbound was last updated.
+        items:
+          type: array
+          description: Inbound line items.
+          items:
+            $ref: "#/components/schemas/InboundItem"
+
+    InboundDetail:
+      description: |
+        Inbound detail returned by `GET /inbounds/{id}`: everything in `Inbound`
+        plus `receipts`, the detail of every receipt (receiving batch).
+
+        The list endpoint (`GET /inbounds`) and the `inbound.completed` webhook
+        return `Inbound` (without `receipts`).
+      allOf:
+        - $ref: "#/components/schemas/Inbound"
+        - type: object
+          properties:
+            receipts:
+              type: array
+              description: |
+                All receipts (receiving batches) of this inbound, oldest first by
+                creation time. Empty array while no receipt exists yet.
+
+                Note the difference between an empty array and an empty receipt:
+                once the warehouse opens a batch (starts receiving but has not
+                taken in any goods), a receipt with an empty `items` array shows
+                up here. To detect "receiving has not started at all", check
+                whether `receipts` itself is empty.
+              items:
+                $ref: "#/components/schemas/InboundReceipt"
+
+    InboundInput:
+      type: object
+      description: Fields accepted when creating or updating an inbound.
+      properties:
+        name:
+          type: string
+          description: Inbound name or reference code (unique within the merchant).
+        eta:
+          type: string
+          format: date
+          description: Expected arrival date (`YYYY-MM-DD`). Required on creation.
+        extra_name:
+          type: string
+          nullable: true
+          description: Additional name field.
+        note:
+          type: string
+          nullable: true
+          description: Free-form note.
+        warehouse:
+          type: string
+          nullable: true
+          description: Receiving warehouse name. Defaults to the merchant's default warehouse when omitted.
+        supplier:
+          type: string
+          nullable: true
+          description: Supplier name.
+
+    InboundItemInput:
+      type: object
+      description: Line item when creating or updating an inbound.
+      required: [sku, quantity, inventory_type]
+      properties:
+        sku:
+          type: string
+          description: SKU of the product expected to arrive.
+          example: "TEA-500"
+        quantity:
+          type: integer
+          minimum: 0
+          description: Scheduled (expected) quantity. `0` is allowed (e.g. a placeholder line to be received later).
+          example: 100
+        inventory_type:
+          type: string
+          description: |
+            Inventory type code (e.g. good stock, defective). Required.
+            Must be an inventory type code that exists in the organization;
+            omitting it, or sending null or an empty string, causes the line item to
+            fail validation with `422`.
+          example: "GOOD"
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date (for lot-managed products).
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+        identifier:
+          type: string
+          nullable: true
+          description: |
+            Line-level correlation key.
+            When integrating with an ERP or other external system, send **your
+            own document's line number or line ID** (e.g., the ERP purchase
+            order line no.) so you can later match inbound line items and their
+            receiving results (`received_quantity`) one-to-one against your
+            system. GoWarehouse does not interpret this value and does not
+            enforce uniqueness — it is stored as-is and echoed back in inbound
+            queries (both on `items[]` and, per receiving batch, on
+            `receipts[].items[]`) and in `inbound.completed` webhook items.
+            When the same SKU is split across multiple lines (different batches /
+            split deliveries), `sku` alone cannot disambiguate — strongly
+            recommended for ERP integrations.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: |
+            Custom attribute values for the inventory expected to be received
+            (segmentation dimensions beyond batch / expiration). Keys should be
+            attribute names returned by `GET /inventory_attribute_definitions`.
+
+            When creating the inbound, undefined keys are rejected (422
+            `undefined_attribute`) and defined keys are type-checked, but required
+            is NOT enforced (the forecast is plan-layer; values may be left blank).
+            Required enforcement happens at receiving: attributes defined as
+            required must be filled before receiving can complete. Once received,
+            these values become the inventory's `custom_attributes`, which outbound
+            orders then match against using the same keys.
+          example:
+            origin: "TW"
+
+    InboundItem:
+      type: object
+      description: Line item in inbound responses (with receiving progress).
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier of the line item.
+        sku:
+          type: string
+          description: Product SKU.
+        product_id:
+          type: string
+          format: uuid
+          description: Product UUID.
+        product_name:
+          type: string
+          description: Product name.
+        inventory_type:
+          type: string
+          description: Inventory type code.
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        custom_attributes:
+          type: object
+          nullable: true
+          description: Custom key-value data.
+          additionalProperties: true
+        identifier:
+          type: string
+          nullable: true
+          description: Line-level correlation key for external systems. Echoed back exactly as sent in `items[].identifier` when the inbound was created (never generated by GoWarehouse); use it to match line items and receiving results back to the line number / ID in your ERP or other external system. Also echoed in `receipts[].items[].identifier`, so per-batch received quantities can be attributed to the same line.
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+        unplanned:
+          type: boolean
+          description: Whether the item was added ad hoc during receiving (not on the original notice).
+        scheduled_quantity:
+          type: integer
+          description: Scheduled (expected) quantity.
+          example: 100
+        received_quantity:
+          type: integer
+          description: |
+            Quantity received (verified) so far. **Cumulative across all receiving
+            batches**; equals the sum of `received_quantity` over the
+            `receipts[].items[]` entries sharing this `inbound_item_id`.
+          example: 80
+        putaway_quantity:
+          type: integer
+          description: |
+            Quantity put away so far. **Cumulative across all receiving batches**;
+            equals the sum of `putaway_quantity` over the `receipts[].items[]`
+            entries sharing this `inbound_item_id`.
+          example: 60
+
+    InboundReceipt:
+      type: object
+      description: |
+        The header of a single receipt (one receiving batch). Split deliveries
+        produce one receipt per batch, so you can reconstruct how many deliveries
+        arrived and what each one contained.
+
+        Quantities live on `items[]` (see `InboundReceiptItem`); the header
+        itself carries none.
+
+        **Empty receipts**: when the warehouse has opened a batch but taken in no
+        goods yet, `items` is an empty array.
+
+        **Zero-quantity batches**: when an inbound is manually closed short, the
+        system automatically creates a receipt for the items never received. It is
+        returned like any other receipt; it is recognisable by `status` being
+        `done` while all three quantity fields on `items[]` are 0.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier of the receipt.
+        name:
+          type: string
+          nullable: true
+          description: Receipt number.
+          example: "RCV-20260610-001"
+        status:
+          type: string
+          description: |
+            Receipt status: `receiving` (being counted), `pending_putaway`
+            (awaiting putaway), `putting_away` (putaway in progress), `done`.
+          enum:
+            - receiving
+            - pending_putaway
+            - putting_away
+            - done
+          example: "done"
+        received_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Timestamp of the last line received in this batch (i.e. when counting
+            for this batch finished); `null` when nothing has been received yet.
+        putaway_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp when putaway for this batch completed; `null` while incomplete.
+        staging_shelf:
+          type: string
+          nullable: true
+          description: |
+            Name of the staging location where received stock rests before
+            putaway. **Only dynamic-location warehouses have one**; `null`
+            otherwise.
+        items:
+          type: array
+          description: Received lines of this batch, oldest first by creation time.
+          items:
+            $ref: "#/components/schemas/InboundReceiptItem"
+
+    InboundReceiptItem:
+      type: object
+      description: |
+        One received line within a single receiving batch.
+
+        **Quantity semantics**: `received_quantity` is the quantity received in
+        this batch, `putaway_quantity` the part already put away, and
+        `adjusted_quantity` the part written off as an adjustment (shortage,
+        damage, and the like). They relate as
+        `putaway_quantity + adjusted_quantity ≤ received_quantity`; when the
+        owning receipt's `status = done` this is an **equality**.
+
+        `adjusted_quantity` **carries no reason**: the adjustment reason (damage,
+        shortage, stock-count discrepancy, …) is out of scope for this field.
+
+        `inventory_type` / `batch` / `expiration_date` / `manufacturing_date` /
+        `custom_attributes` are the **actual received values** determined on the
+        floor, which may differ from the planned values on `items[]`. For example,
+        stock planned as sellable but re-classified as damaged on arrival carries
+        the damaged code here while `items[]` still shows the planned one.
+
+        **Zero-quantity batches**: when an inbound is manually closed short, the
+        system automatically creates a receipt (`status = done`) for the items
+        never received, whose lines carry 0 in all three quantity fields.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier of the received line.
+        inbound_item_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            ID of the inbound line item this belongs to (`items[].id`). Use it to
+            roll per-batch quantities back up to the line item level.
+        sku:
+          type: string
+          nullable: true
+          description: Product SKU (same value as the matching `items[].sku`).
+        identifier:
+          type: string
+          nullable: true
+          description: |
+            Line-level correlation key, echoed from the matching
+            `items[].identifier`. Lets an ERP integration attribute each batch's
+            received quantity directly to its own document line.
+        inventory_type:
+          type: string
+          description: |
+            Inventory type code as actually determined during this receiving
+            batch; may differ from the planned value (the matching
+            `items[].inventory_type` is what the inbound was created with).
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number as actually received.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date as actually received.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date as actually received.
+        custom_attributes:
+          type: object
+          nullable: true
+          description: |
+            Custom key-value data as actually recorded during this receiving
+            batch; may differ from the planned value (the matching
+            `items[].custom_attributes` is what the inbound was created with).
+          additionalProperties: true
+        received_quantity:
+          type: integer
+          description: Quantity received in this batch.
+          example: 10
+        putaway_quantity:
+          type: integer
+          description: Portion of this batch's received quantity already put away.
+          example: 8
+        adjusted_quantity:
+          type: integer
+          description: |
+            Portion of this batch's received quantity written off as an adjustment
+            (shortage, damage, …). Carries no reason.
+          example: 2
+        received_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp this line was received; `null` when not yet received.
+        putaway_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp this line was put away; `null` when not yet put away.
+        serial_numbers:
+          type: array
+          description: |
+            Serial numbers actually scanned in this batch (non-empty only for
+            serial-managed products), in scan order.
+
+            This field is **per batch**; concatenate the arrays of all batches
+            sharing an `inbound_item_id` for the full list. Under normal
+            operation a serial number appears in only one batch, but re-scans or
+            mismatch re-verification may leave the same serial in multiple
+            batches — dedupe by serial value when ingesting.
+          items:
+            type: string
+          example: ["SN-001", "SN-002"]
+
+    Shipment:
+      type: object
+      description: A shipment (one carrier consignment, possibly covering multiple orders).
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "990e8400-e29b-41d4-a716-446655440004"
+        status:
+          type: string
+          description: Current shipment status.
+          enum:
+            - waiting
+            - print_error
+            - shipped
+            - in_transit
+            - arrived_at_hub
+            - arrived_at_destination
+            - received
+            - returned
+            - returned_to_sender
+            - problem
+          example: "shipped"
+        tracking_number:
+          type: string
+          nullable: true
+          description: Carrier tracking number.
+          example: "903412345678"
+        reference_number:
+          type: string
+          nullable: true
+          description: Carrier reference number.
+        quantity:
+          type: integer
+          description: Number of parcels (boxes) in the consignment.
+          example: 1
+        shipping_type:
+          type: string
+          description: Shipping type code.
+          example: "tcat"
+        warehouse:
+          type: string
+          nullable: true
+          description: Name of the dispatching warehouse.
+          example: "Taipei Warehouse"
+        delivery_with_pickup:
+          type: boolean
+          description: Whether delivery is combined with a reverse-logistics pickup.
+        scheduled_date:
+          type: string
+          format: date
+          nullable: true
+          description: Scheduled dispatch / pickup date.
+        arrival_date:
+          type: string
+          format: date
+          nullable: true
+          description: Requested arrival date.
+        orders:
+          type: array
+          description: Names of the orders covered by this shipment (multiple when merged).
+          items:
+            type: string
+          example: ["ORD-20260610-001"]
+        return_order:
+          type: string
+          nullable: true
+          description: Name of the associated return order (for reverse-logistics shipments).
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp.
+
+    ReturnOrder:
+      type: object
+      description: Return order header fields (shared by list and detail; detail adds `items` / `unplanned_items` / `return_receipts`).
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "aa0e8400-e29b-41d4-a716-446655440005"
+        name:
+          type: string
+          description: Return order name.
+          example: "RO-20260610-001"
+        status:
+          type: string
+          description: Current return order status.
+          enum:
+            - pending
+            - partial_received
+            - received
+            - done
+            - canceled
+          example: "pending"
+        order:
+          type: string
+          nullable: true
+          description: Name of the source order.
+          example: "ORD-20260610-001"
+        warehouse:
+          type: string
+          description: Name of the receiving warehouse.
+          example: "Taipei Warehouse"
+        note:
+          type: string
+          nullable: true
+          description: Note.
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp.
+
+    ReturnOrderItem:
+      type: object
+      description: A return order line item, with received quantity aggregated across receipts.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Line item unique identifier.
+        sku:
+          type: string
+          description: Product SKU.
+          example: "TEA-500"
+        product_id:
+          type: string
+          format: uuid
+          description: Product ID.
+        product_name:
+          type: string
+          description: Product name.
+        inventory_type:
+          type: string
+          description: Inventory type code.
+          example: "NORMAL"
+        quantity:
+          type: integer
+          description: Planned return quantity.
+          example: 5
+        received_quantity:
+          type: integer
+          description: Quantity received so far (aggregated across return receipts). Only receipts in `in_progress` / `verified` / `done` status are counted.
+          example: 3
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        custom_attributes:
+          type: object
+          nullable: true
+          description: Custom key-value data.
+          additionalProperties: true
+        identifier:
+          type: string
+          nullable: true
+          description: |
+            Line item identifier (for external system mapping). Note: the current
+            return order creation flows do not carry over the original order
+            item's identifier, so this field is usually null.
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+
+    ReturnReceipt:
+      type: object
+      description: The result of one return receiving session (a return order may be received in several sessions).
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Return receipt unique identifier.
+        name:
+          type: string
+          description: Return receipt name.
+          example: "RR-20260610-001"
+        status:
+          type: string
+          description: |
+            Return receipt status. Draft (`pending`) and canceled (`canceled`) receipts
+            never appear in this array, and are never counted towards any
+            `received_quantity`.
+            `in_progress` means the operator is still receiving: its `received_quantity`
+            is a work-in-progress figure that may still go up or down, and a `verified`
+            receipt sent back for correction leaves this array altogether (lowering
+            `items[].received_quantity` accordingly). Filter to `verified` / `done`
+            before settling or refunding.
+          enum:
+            - in_progress
+            - verified
+            - done
+          example: "verified"
+        verified_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When receiving was completed; null while still in progress.
+        done_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the receipt was converted into an inbound; null until then.
+        tracking_number:
+          type: string
+          nullable: true
+          description: Tracking number of the returned shipment.
+          example: "903412345678"
+        box_count:
+          type: integer
+          nullable: true
+          description: Number of returned boxes.
+          example: 2
+        shipping_type:
+          type: string
+          nullable: true
+          description: Shipping type code of the returned shipment.
+          example: "tcat"
+        shipping_fee:
+          type: string
+          nullable: true
+          description: Return shipping fee (fixed 2-decimal string).
+          example: "120.00"
+        inbound_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: ID of the inbound this receipt was converted into; null until converted.
+        inbound:
+          type: string
+          nullable: true
+          description: Name of the inbound this receipt was converted into; null until converted.
+        note:
+          type: string
+          nullable: true
+          description: Receiving note.
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp.
+        items:
+          type: array
+          description: Line items received in this session.
+          items:
+            $ref: "#/components/schemas/ReturnReceiptItem"
+
+    ReturnReceiptItem:
+      type: object
+      description: |
+        A line item of one return receiving session, with the good / defective
+        classification and the quantity received in that session.
+        Line items carry no row id of their own: rows are rewritten wholesale on every
+        operator autosave, so any such id would change without the line itself changing.
+        Use `return_order_item_id` to link a line back to `items[]`.
+      properties:
+        return_order_item_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: ID of the matched return order line item; null for unplanned returned items.
+        unplanned:
+          type: boolean
+          description: Whether the item was actually received but is not on the return order (unplanned returned item).
+        sku:
+          type: string
+          description: Product SKU.
+          example: "TEA-500"
+        product_id:
+          type: string
+          format: uuid
+          description: Product ID.
+        product_name:
+          type: string
+          description: Product name.
+        inventory_type:
+          type: string
+          description: Inventory type code — the good / defective classification decided during this receiving session.
+          example: "NORMAL"
+        quantity:
+          type: integer
+          description: Quantity expected in this receiving session; 0 for unplanned items.
+          example: 5
+        received_quantity:
+          type: integer
+          description: Quantity actually received in this session.
+          example: 3
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        custom_attributes:
+          type: object
+          nullable: true
+          description: Custom key-value data.
+          additionalProperties: true
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+
+    ReturnOrderUnplannedItem:
+      type: object
+      description: |
+        Rolled-up unplanned returned item (received but not on the return order).
+        Equals the `return_receipts[].items` entries with `unplanned: true`, grouped
+        across receipts by (product, inventory type, batch, expiration date,
+        manufacturing date). Rows whose `received_quantity` is 0 do not form a group
+        (so this array may contain fewer rows than the unplanned rows inside
+        `return_receipts`, while the totals match).
+      properties:
+        product_id:
+          type: string
+          format: uuid
+          description: Product ID.
+        sku:
+          type: string
+          description: Product SKU.
+          example: "TEA-500"
+        product_name:
+          type: string
+          description: Product name.
+        inventory_type:
+          type: string
+          description: Inventory type code — the good / defective classification decided during receiving.
+          example: "DEFECTIVE"
+        batch:
+          type: string
+          nullable: true
+          description: Batch / lot number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        received_quantity:
+          type: integer
+          description: Quantity received, aggregated across return receipts.
+          example: 4
+
+    # -- Webhook schemas --
+
+    WebhookInput:
+      type: object
+      description: Fields accepted when creating or updating a webhook subscription.
+      required: [name, url, events]
+      properties:
+        name:
+          type: string
+          description: Display name for identification.
+        url:
+          type: string
+          description: Receiver HTTPS URL (https is enforced in production; private / link-local addresses are rejected).
+        description:
+          type: string
+          nullable: true
+        active:
+          type: boolean
+          default: true
+        events:
+          type: array
+          description: |
+            Subscribed events. Currently available: order.shipped / order.cancelled /
+            inbound.completed / shipment.shipped / shipment.status_changed /
+            inventory.updated.
+
+            `inventory.updated` has different delivery semantics from the other
+            events: it is a debounced (product, warehouse) sellable-level snapshot
+            (not per-change, not a delta). Multiple changes to the same pair
+            within the quiet window coalesce into one delivery; receivers simply
+            overwrite with the latest values.
+          items:
+            type: string
+            enum: [order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated]
+
+    Webhook:
+      type: object
+      description: A webhook subscription.
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+        description:
+          type: string
+          nullable: true
+        events:
+          type: array
+          items:
+            type: string
+        active:
+          type: boolean
+        consecutive_failures:
+          type: integer
+          description: Number of consecutive delivery failures; at 10 the webhook is automatically deactivated (`active` becomes false) and must be re-enabled manually after fixing the receiver.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    WebhookDetail:
+      allOf:
+        - $ref: "#/components/schemas/Webhook"
+        - type: object
+          properties:
+            secret_key:
+              type: string
+              description: Masked display (first 8 + last 4 characters).
+            recent_deliveries:
+              type: array
+              items:
+                $ref: "#/components/schemas/WebhookDeliverySummary"
+
+    WebhookDeliverySummary:
+      type: object
+      description: Summary of a webhook delivery record.
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+        status:
+          type: string
+          enum: [pending, delivering, success, failed, retrying]
+        response_status:
+          type: integer
+          nullable: true
+        duration_ms:
+          type: number
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    WebhookEventEnvelope:
+      type: object
+      description: |
+        The HTTP POST body pushed by webhooks. Signature verification
+        (Stripe-style, replay-safe):
+        `expected = hex(HMAC-SHA256(secret_key, "{X-GW-Timestamp}." + raw_body))`,
+        compared against the part after `sha256=` in `X-GW-Signature`; also check
+        that the timestamp is within 5 minutes of the current time.
+        Headers: X-GW-Event (event name), X-GW-Event-Id (idempotency / dedup key,
+        stable across retries), X-GW-Delivery-Id, X-GW-Timestamp, X-GW-Signature.
+        Delivery is at-least-once and unordered; receivers must deduplicate
+        idempotently by X-GW-Event-Id and respond 2xx within 10 seconds
+        (timeouts count as failures and are retried with 1m/5m/30m/2h/8h backoff,
+        6 attempts in total; actual delay includes up to 5 minutes of scheduler
+        interval).
+      properties:
+        event:
+          type: string
+          example: order.shipped
+        event_id:
+          type: string
+          format: uuid
+          example: "01977a3e-5b2c-7f10-8a4d-3e9f12c45678"
+          description: Generated once per event occurrence (UUIDv7, time-ordered); stable across retries — use it as the idempotency / dedup key.
+        occurred_at:
+          type: string
+          format: date-time
+        api_version:
+          type: string
+          example: v1
+        merchant:
+          type: string
+          description: Merchant name.
+        data:
+          description: |
+            Event payload, same shape as the corresponding GET endpoint:
+            order.* → Order (with items), inbound.completed → Inbound (with items
+            but **without** the `receipts` receiving detail — the webhook payload
+            is built inside the business transaction, so it carries only the
+            header and line items; call `GET /inbounds/{id}` for receiving
+            detail), shipment.shipped / shipment.status_changed → Shipment
+            (`data.status` carries the latest tracking status), inventory.updated →
+            InventoryLevel (aggregated product + warehouse level snapshot;
+            no corresponding GET endpoint).
+          oneOf:
+            - $ref: "#/components/schemas/Order"
+            - $ref: "#/components/schemas/Inbound"
+            - $ref: "#/components/schemas/Shipment"
+            - $ref: "#/components/schemas/InventoryLevel"
+
+    InventoryLevel:
+      type: object
+      description: |
+        Event payload of the `inventory.updated` webhook: the current sellable
+        level snapshot for a (product, warehouse) pair
+        (available = on_hand - allocated - held).
+        Delivered debounced; idempotent under at-least-once — receivers should
+        overwrite with the latest values, never accumulate.
+      properties:
+        product_id:
+          type: string
+          format: uuid
+          description: Product ID.
+        product_sku:
+          type: string
+          description: Product SKU.
+        warehouse_id:
+          type: string
+          format: uuid
+          description: Warehouse ID.
+        available_quantity:
+          type: integer
+          description: Sellable quantity (on_hand − allocated − held).
+        on_hand_quantity:
+          type: integer
+          description: Physical on-hand quantity.
+        allocated_quantity:
+          type: integer
+          description: Allocated (awaiting shipment) quantity.
+        held_quantity:
+          type: integer
+          description: Held quantity.
