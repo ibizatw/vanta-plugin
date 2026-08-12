@@ -1,7 +1,7 @@
 {
   "name": "vanta-plugin",
-  "version": "0.1.0",
-  "description": "Use Vanta with live GoWarehouse products, inventory, orders, inbounds, returns, and warehouse operations.",
+  "version": "0.2.0",
+  "description": "Use live GoWarehouse operations and build reliable Partners API integrations with Vanta.",
   "author": {
     "name": "Vanta",
     "url": "https://gowarehouse.ai"
@@ -20,6 +20,12 @@
     "shipping",
     "inbound",
     "returns",
+    "api",
+    "developer",
+    "integration",
+    "webhook",
+    "erp",
+    "ecommerce",
     "倉庫",
     "倉儲",
     "庫存",
@@ -31,8 +37,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Vanta for GoWarehouse",
-    "shortDescription": "Ask about products, stock, orders, and warehouse work.",
-    "longDescription": "Connect ChatGPT and Codex to your live GoWarehouse data through OAuth. Search products and inventory, check orders and shipments, manage inbound and return workflows, and consult GoWarehouse operating rules.",
+    "shortDescription": "Run warehouse work and build Partners API integrations.",
+    "longDescription": "Connect ChatGPT and Codex to live GoWarehouse data through OAuth, and help developers integrate ERP, ecommerce, OMS, and webhook systems with GoWarehouse Partners API v1. Search products and inventory, check orders and shipments, manage inbound and return workflows, consult operating rules, and understand document lifecycles.",
     "developerName": "Vanta",
     "category": "Productivity",
     "capabilities": [
@@ -48,7 +54,8 @@
     "defaultPrompt": [
       "查詢目前庫存不足的商品。",
       "列出最近待處理的訂單與出貨狀態。",
-      "查看本週入庫與退貨進度。"
+      "查看本週入庫與退貨進度。",
+      "使用 Partners API 設計 ERP 訂單與 webhook 串接。"
     ]
   },
   "mcpServers": "./.mcp.json"

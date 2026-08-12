@@ -1,0 +1,59 @@
+# Integration patterns
+
+## Product-master synchronization
+
+1. Read product attribute definitions.
+2. Map the source SKU to the GoWarehouse Product ID and persist the mapping.
+3. Create or update with documented scalar types and complete custom-attribute semantics.
+4. Treat SKU conflicts as reconciliation errors, not automatic permission to overwrite an unrelated product.
+5. Read the Product back and store its current `updated_at`.
+
+## Order ingestion
+
+1. Validate SKUs and public reference values before accepting the source order for dispatch.
+2. Persist a local pending submission with the source order ID and stable GoWarehouse `name`.
+3. Submit the flat Order payload.
+4. Interpret unknown SKUs by policy: the default `auto_create` policy accepts the Order but leaves the affected item unresolved (`product_id: null`); `strict` rejects it with `422 sku_not_found_strict`.
+5. On success, persist the returned GoWarehouse ID and confirm every item has a `product_id` before acknowledging the source event for dispatch.
+6. On timeout or lost response, reconcile before retrying the create.
+7. Track Order and Shipment separately; consume webhooks and run an overlapping incremental poll.
+
+Do not acknowledge an ambiguous write as either success or failure until reconciliation completes.
+
+## Inbound/ASN ingestion
+
+1. Resolve warehouse, supplier, SKU, inventory type, and required attributes.
+2. Create the planned Inbound and persist its ID with the ASN.
+3. Stop replacing items once the Inbound is no longer editable.
+4. Observe actual receipts through the Inbound detail response.
+5. Treat receiving and putaway as separate milestones.
+
+## Inventory replication
+
+- Model GoWarehouse as the source for warehouse availability.
+- Store snapshots by Product and Warehouse, including the source timestamp.
+- Apply `inventory.updated` by overwrite, never by addition.
+- Schedule a complete or incremental snapshot reconciliation to recover missed/coalesced events.
+- Keep on-hand, available, allocated, and held meanings distinct when the response exposes them.
+
+## Incremental polling loop
+
+1. Load the last committed checkpoint.
+2. Subtract a small overlap interval.
+3. Query with the documented update-time filter and stable filters.
+4. Follow `since_id` until `has_more` is false.
+5. Upsert by GoWarehouse ID, accepting newer `updated_at` values.
+6. Advance the checkpoint only after every page commits successfully.
+
+## Test matrix
+
+- Valid and missing bearer token.
+- Missing scope and IP restriction.
+- Order unknown SKU under both `auto_create` and `strict`; Inbound unknown SKU/reference and cross-merchant invisibility represented as 404.
+- Field-level validation errors.
+- PATCH omitted/null/empty-string/false behavior.
+- Multi-page traversal and restart after a failed page.
+- 429 with `Retry-After`.
+- Read retry and ambiguous write timeout.
+- Webhook valid/invalid signature, stale timestamp, replay, duplicate event, and out-of-order event.
+- Lifecycle cases: partial allocation, partial shipment, received-not-put-away, return correction, and shipment delivery after Order shipment.
