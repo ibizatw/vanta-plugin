@@ -13,9 +13,10 @@
 1. Validate SKUs and public reference values before accepting the source order for dispatch.
 2. Persist a local pending submission with the source order ID and stable GoWarehouse `name`.
 3. Submit the flat Order payload.
-4. On success, persist the returned GoWarehouse ID before acknowledging the source event.
-5. On timeout or lost response, reconcile before retrying the create.
-6. Track Order and Shipment separately; consume webhooks and run an overlapping incremental poll.
+4. Interpret unknown SKUs by policy: the default `auto_create` policy accepts the Order but leaves the affected item unresolved (`product_id: null`); `strict` rejects it with `422 sku_not_found_strict`.
+5. On success, persist the returned GoWarehouse ID and confirm every item has a `product_id` before acknowledging the source event for dispatch.
+6. On timeout or lost response, reconcile before retrying the create.
+7. Track Order and Shipment separately; consume webhooks and run an overlapping incremental poll.
 
 Do not acknowledge an ambiguous write as either success or failure until reconciliation completes.
 
@@ -48,7 +49,7 @@ Do not acknowledge an ambiguous write as either success or failure until reconci
 
 - Valid and missing bearer token.
 - Missing scope and IP restriction.
-- Unknown SKU/reference and cross-merchant invisibility represented as 404.
+- Order unknown SKU under both `auto_create` and `strict`; Inbound unknown SKU/reference and cross-merchant invisibility represented as 404.
 - Field-level validation errors.
 - PATCH omitted/null/empty-string/false behavior.
 - Multi-page traversal and restart after a failed page.
