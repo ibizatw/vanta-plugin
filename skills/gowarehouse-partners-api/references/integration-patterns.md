@@ -39,11 +39,14 @@ Do not acknowledge an ambiguous write as either success or failure until reconci
 ## Incremental polling loop
 
 1. Load the last committed checkpoint.
-2. Subtract a small overlap interval.
-3. Query with the documented update-time filter and stable filters.
-4. Follow `since_id` until `has_more` is false.
-5. Upsert by GoWarehouse ID, accepting newer `updated_at` values.
-6. Advance the checkpoint only after every page commits successfully.
+2. Subtract a small overlap interval to derive `updated_at_min`, then capture a fixed `updated_at_max` before the first request.
+3. Build the first request with that fixed time window and the workflow's stable filters, without `since_id`.
+4. Upsert each page idempotently by GoWarehouse ID, accepting newer `updated_at` values.
+5. While `has_more` is true, require a non-empty response `since_id` and request the next page with every parameter unchanged except that cursor.
+6. Advance the checkpoint to the fixed `updated_at_max` only after the final page commits successfully.
+7. On failure, keep the old checkpoint and retry the same window or restart it without a cursor. Start the next window without reusing the completed window's `since_id`.
+
+Do not let `updated_at` filters move while traversing pages. A moving upper bound changes the result set underneath the ID cursor and can cause missed or duplicate records. Use a periodic full reconciliation when the integration requires recovery from best-effort webhook or projection-timestamp failures.
 
 ## Test matrix
 
@@ -52,7 +55,7 @@ Do not acknowledge an ambiguous write as either success or failure until reconci
 - Order unknown SKU under both `auto_create` and `strict`; Inbound unknown SKU/reference and cross-merchant invisibility represented as 404.
 - Field-level validation errors.
 - PATCH omitted/null/empty-string/false behavior.
-- Multi-page traversal and restart after a failed page.
+- Multi-page traversal with a fixed time window, unchanged filters, cursor reset for the next window, and no checkpoint advancement after a failed page.
 - 429 with `Retry-After`.
 - Read retry and ambiguous write timeout.
 - Webhook valid/invalid signature, stale timestamp, replay, duplicate event, and out-of-order event.

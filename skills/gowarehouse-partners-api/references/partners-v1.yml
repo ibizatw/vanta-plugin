@@ -6,6 +6,26 @@ info:
   description: |
     API for merchants to integrate their own systems (ERP, e-commerce) with GoWarehouse WMS.
 
+    ## Accelerate integration with the AI skill (optional)
+
+    Install the official
+    [`gowarehouse-partners-api`](https://github.com/ibizatw/vanta-plugin) skill in
+    Codex, Claude Code, or another compatible skill-based agent:
+
+    ```bash
+    npx skills add ibizatw/vanta-plugin --skill gowarehouse-partners-api
+    ```
+
+    Start a new agent session after installation, then invoke
+    `$gowarehouse-partners-api` explicitly or ask about GoWarehouse Partners API
+    integration design, code generation, review, or debugging.
+
+    Recommendations:
+
+    - The skill follows the current Partners API v1 OpenAPI contract. Use `/api/partners/v1` for new integrations; do not use it to design a legacy API integration.
+    - Explaining, designing, generating, or reviewing code does not require a GoWarehouse token. Live API calls still require a Bearer token issued by an Admin Integration with the correct scopes.
+    - Store the token in an environment variable or secrets manager. Never paste it into a prompt or put it in source code, logs, or version control.
+
     ## Authentication
 
     All requests must include a Bearer token in the `Authorization` header:
@@ -76,7 +96,16 @@ info:
     - `since_id` — cursor pointing to the last record in the current page.
     - `has_more` — `true` if there are more records after this page.
 
-    To fetch the next page, pass the returned `since_id` as a query parameter.
+    To fetch the next page, preserve every filter from the first request and pass
+    the returned `since_id` as the only changed query parameter. Every list is
+    paginated by `id` descending. Time ranges such as `created_at_min/max` and
+    `updated_at_min/max` only filter the result set; they don't change its order
+    or become part of the cursor.
+
+    For incremental sync, fix `updated_at_min` and `updated_at_max` for the entire
+    sync window and reuse that exact window on every page until `has_more` is
+    `false`. Advance the watermark only after the full window completes, and don't
+    reuse the previous window's `since_id` when starting the next one.
 
     ## Rate Limiting
 
@@ -934,6 +963,11 @@ paths:
         Returns a paginated list of inventory records for the authenticated merchant.
         Optionally filter by warehouse.
 
+        A record's `updated_at` advances after commit when any response-visible quantity
+        changes, including shelf-level physical or pickable stock changes. Child changes
+        may be coalesced, so this timestamp represents when the current parent projection
+        became eligible for incremental sync rather than the exact child-event time.
+
         **Required scope:** `inventory:read`
       parameters:
         - name: ids
@@ -1122,6 +1156,12 @@ paths:
       description: |
         Returns a paginated list of inbound receipts for the authenticated merchant,
         including line items and receiving progress.
+
+        An Inbound's `updated_at` advances after commit when its plan, receipt batches,
+        receiving facts, putaway progress, adjustments, or receipt serial membership
+        changes. Child changes may be coalesced, so this timestamp represents when the
+        current parent projection became eligible for incremental sync rather than the
+        exact child-event time.
 
         **Required scope:** `inbounds:read`
       parameters:
@@ -1758,12 +1798,12 @@ paths:
                             properties:
                               items:
                                 type: array
-                                description: Return order line items.
+                                description: Return order line items, ordered by line item creation.
                                 items:
                                   $ref: "#/components/schemas/ReturnOrderItem"
                               unplanned_items:
                                 type: array
-                                description: Rolled-up unplanned returned items (received but not on the return order). Returned by the detail endpoint only; not included in the list.
+                                description: Rolled-up unplanned returned items (received but not on the return order), sorted ascending by (product_id, inventory_type, batch, expiration_date, manufacturing_date) with nulls first. Returned by the detail endpoint only; not included in the list.
                                 items:
                                   $ref: "#/components/schemas/ReturnOrderUnplannedItem"
                               return_receipts:
@@ -1881,7 +1921,7 @@ paths:
                 message: "webhook_event_not_supported"
                 interpolations:
                   events: "order.created"
-                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated"
+                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1968,7 +2008,7 @@ paths:
                 message: "webhook_event_not_supported"
                 interpolations:
                   events: "order.created"
-                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated"
+                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3260,8 +3300,8 @@ components:
           type: integer
           description: |
             Total physical on-hand quantity (sum across all shelf locations),
-            before deducting allocated / held. The difference from `available_quantity`
-            is the amount already committed to fulfillments or reserved.
+            including staging and before deducting allocated / held. The difference
+            from `available_quantity` can include staging, allocated, and held stock.
           example: 150
         allocated_quantity:
           type: integer
@@ -4145,16 +4185,24 @@ components:
           description: |
             Subscribed events. Currently available: order.shipped / order.cancelled /
             inbound.completed / shipment.shipped / shipment.status_changed /
-            inventory.updated.
+            inventory.updated / return_receipt.verified / return_order.received.
 
             `inventory.updated` has different delivery semantics from the other
             events: it is a debounced (product, warehouse) sellable-level snapshot
             (not per-change, not a delta). Multiple changes to the same pair
             within the quiet window coalesce into one delivery; receivers simply
             overwrite with the latest values.
+
+            `return_receipt.verified` fires whenever a receipt associated with a
+            return order is verified (a return order may have several);
+            `return_order.received` fires when receiving is finalized. Both carry
+            a return-order snapshot in `data`; the receipt event additionally
+            carries `data.return_receipt_id`. Call `GET /return_orders/{id}` for
+            the complete receipt breakdown. Blind receipts without a return order
+            are outside this Return Orders webhook contract.
           items:
             type: string
-            enum: [order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated]
+            enum: [order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received]
 
     Webhook:
       type: object
@@ -4264,19 +4312,25 @@ components:
             detail), shipment.shipped / shipment.status_changed → Shipment
             (`data.status` carries the latest tracking status), inventory.updated →
             InventoryLevel (aggregated product + warehouse level snapshot;
-            no corresponding GET endpoint).
+            no corresponding GET endpoint), return_receipt.verified /
+            return_order.received → ReturnOrderEvent (return-order header + item
+            aggregates; `data.id` is the return order ID and receipt events also
+            carry `data.return_receipt_id`).
           oneOf:
             - $ref: "#/components/schemas/Order"
             - $ref: "#/components/schemas/Inbound"
             - $ref: "#/components/schemas/Shipment"
             - $ref: "#/components/schemas/InventoryLevel"
+            - $ref: "#/components/schemas/ReturnOrderEvent"
 
     InventoryLevel:
       type: object
       description: |
-        Event payload of the `inventory.updated` webhook: the current sellable
-        level snapshot for a (product, warehouse) pair
-        (available = on_hand - allocated - held).
+        Event payload of the `inventory.updated` webhook: the current inventory
+        level snapshot for a (product, warehouse) pair. For backward compatibility,
+        `on_hand_quantity` remains pickable on-hand and excludes staging;
+        `physical_on_hand_quantity` is the physical total including staging.
+        `available_quantity` excludes staging, allocated, and held stock.
         Delivered debounced; idempotent under at-least-once — receivers should
         overwrite with the latest values, never accumulate.
       properties:
@@ -4293,13 +4347,44 @@ components:
           description: Warehouse ID.
         available_quantity:
           type: integer
-          description: Sellable quantity (on_hand − allocated − held).
+          description: Sellable quantity (pickable stock − allocated − held); excludes staging stock.
         on_hand_quantity:
           type: integer
-          description: Physical on-hand quantity.
+          description: Pickable on-hand quantity; excludes staging stock (legacy v1 field).
+        physical_on_hand_quantity:
+          type: integer
+          description: Total physical on-hand quantity across all shelf locations, including staging.
         allocated_quantity:
           type: integer
           description: Allocated (awaiting shipment) quantity.
         held_quantity:
           type: integer
           description: Held quantity.
+
+    ReturnOrderEvent:
+      description: |
+        Event payload for `return_receipt.verified` / `return_order.received`:
+        return-order header, aggregated planned items, and aggregated unplanned
+        returned items (equivalent to `GET /return_orders/{id}` without the
+        `return_receipts` breakdown). For `return_receipt.verified`, `data.id`
+        is still the return order ID, not the receipt ID; use it to call
+        `GET /return_orders/{id}` for that receipt's item details. Blind receipts
+        without a return order do not emit this Return Orders webhook.
+      allOf:
+        - $ref: "#/components/schemas/ReturnOrder"
+        - type: object
+          properties:
+            return_receipt_id:
+              type: string
+              format: uuid
+              description: Present only for `return_receipt.verified`; identifies the receipt that triggered the event.
+            items:
+              type: array
+              description: Return-order items with received quantity aggregated across receipts.
+              items:
+                $ref: "#/components/schemas/ReturnOrderItem"
+            unplanned_items:
+              type: array
+              description: Aggregated unplanned returned items (physically received but not on the return order).
+              items:
+                $ref: "#/components/schemas/ReturnOrderUnplannedItem"
