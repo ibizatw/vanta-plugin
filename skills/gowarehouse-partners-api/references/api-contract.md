@@ -53,12 +53,22 @@ Do not discard field-level `errors`. Preserve their machine-readable `message` a
 
 ## Pagination and incremental reads
 
-- List endpoints generally accept `page_size` from 1 to 200 and `since_id` as an opaque cursor.
-- Read `since_id` and `has_more` from each response.
-- Do not parse, increment, compare, or synthesize a cursor.
-- Keep the same filters for every page in one traversal.
-- For incremental synchronization, use documented `updated_at_min` or other date filters, overlap the checkpoint window, and deduplicate by resource ID plus `updated_at`.
+- List endpoints generally accept `page_size` from 1 to 200 and paginate by `id` descending.
+- Read `since_id` and `has_more` from each response. Although `since_id` identifies the last record on the page, treat it as opaque: do not parse, increment, compare, or synthesize it.
+- Start each traversal without `since_id`. For every later page, preserve the first request's parameters exactly and change only `since_id` to the value returned by the previous response.
+- Continue until `has_more` is `false`. Treat `has_more: true` without a non-empty `since_id` as a contract error instead of looping.
+- Do not carry a completed traversal's `since_id` into another traversal.
 - Sparse `fields` applies only to top-level keys; requesting `items.id` retains the whole top-level `items` object.
+
+For incremental synchronization:
+
+1. Load the last committed checkpoint and subtract a small overlap interval to derive `updated_at_min`.
+2. Capture a fixed `updated_at_max` before the first request. Reuse that exact `updated_at_min` / `updated_at_max` window and all other filters on every page.
+3. Follow the response `since_id` until `has_more` is `false`, committing idempotent upserts by GoWarehouse resource ID and `updated_at`.
+4. Advance the checkpoint to the fixed `updated_at_max` only after the complete window commits successfully.
+5. If any page fails, leave the checkpoint unchanged. Retry only with the same window and filters, or restart that window without `since_id`; never continue with a cursor under different filters.
+
+Use overlapping windows and deduplication for routine incremental polling. Where completeness matters, also schedule periodic full reconciliation because webhook delivery and child-to-parent projection timestamps are best effort.
 
 ## Rate limits and retries
 
@@ -75,7 +85,7 @@ The documented limits are 180 requests per minute and a 10-request-per-second bu
 - Token is injected securely and redacted from logs.
 - JSON encoding preserves decimals, booleans, dates, and PATCH clearing semantics.
 - Non-2xx responses retain HTTP status, error code, interpolations, and field errors.
-- Pagination consumes all required pages.
+- Pagination freezes one incremental time window, changes only `since_id` between pages, consumes through `has_more: false`, and resets the cursor for the next window.
 - Retry policy distinguishes reads, rate limiting, and ambiguous writes.
 - Logs include request/correlation metadata but exclude tokens and unnecessary personal data.
 - Tests cover 401, 403, 404, 422, 429, timeout, and pagination behavior relevant to the integration.

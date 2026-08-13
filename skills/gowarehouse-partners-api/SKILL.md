@@ -43,7 +43,7 @@ Help developers build reliable merchant integrations against the public GoWareho
 - Preserve GoWarehouse machine-readable error codes and field errors for callers.
 - Follow `Retry-After` for `429`. Retry safe reads with bounded exponential backoff and jitter.
 - Do not blindly retry an ambiguous create/update/cancel after a timeout. Reconcile with a stable business identifier or persisted GoWarehouse resource ID first.
-- Consume every cursor page required by the workflow; do not assume the first page is complete.
+- Consume every cursor page required by the workflow; do not assume the first page is complete. For incremental reads, freeze one `updated_at_min` / `updated_at_max` window, keep every request parameter unchanged except the returned `since_id`, and advance the checkpoint only after `has_more` is false.
 - For webhooks, verify the signature against the raw body before parsing, reject stale timestamps, deduplicate by event ID, enqueue durable work, and respond quickly.
 - Add contract-oriented tests for authentication, validation errors, pagination, rate limits, timeout ambiguity, webhook replay, and out-of-order delivery as applicable.
 
