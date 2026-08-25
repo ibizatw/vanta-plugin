@@ -16,9 +16,10 @@ info:
     npx skills add ibizatw/vanta-plugin --skill gowarehouse-partners-api
     ```
 
-    Start a new agent session after installation, then invoke
-    `$gowarehouse-partners-api` explicitly or ask about GoWarehouse Partners API
-    integration design, code generation, review, or debugging.
+    Start a new agent session after installation. In Codex, explicitly invoke
+    `$gowarehouse-partners-api`; in Claude Code, invoke `/gowarehouse-partners-api`.
+    You can also ask about GoWarehouse Partners API integration design, code
+    generation, review, or debugging.
 
     Recommendations:
 
@@ -203,6 +204,11 @@ paths:
       description: |
         Returns a paginated list of products belonging to the authenticated merchant.
 
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
+
         **Required scope:** `products:read`
       parameters:
         - name: ids
@@ -298,6 +304,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -573,6 +581,11 @@ paths:
         Returns a paginated list of orders belonging to the authenticated merchant.
         Supports filtering by status (multiple values allowed).
 
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
+
         **Required scope:** `orders:read`
       parameters:
         - name: ids
@@ -667,6 +680,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -958,29 +973,58 @@ paths:
     get:
       operationId: listInventories
       tags: [Inventories]
-      summary: List inventories
+      summary: List inventory batches
       description: |
-        Returns a paginated list of inventory records for the authenticated merchant.
-        Optionally filter by warehouse.
+        Returns a paginated list of inventory **batches** for the authenticated merchant.
+
+        **One Inventory record is one batch of goods, not a product's level at a warehouse.**
+        Within the same (product, warehouse) pair, any difference in batch number,
+        expiration date, manufacturing date, inventory type, or custom attributes makes a
+        separate batch, so several records are returned. The `batch`, `expiration_date`,
+        `manufacturing_date`, `inventory_type`, `custom_attributes`, and `inbound_id`
+        fields are what distinguish them — and they are the same dimensions order
+        `items[]` use for allocation.
+
+        If you only need "how much of this SKU can I sell from this warehouse", use
+        [`GET /inventory_levels`](#tag/inventories/get/inventory_levels) instead: it is
+        already aggregated and matches the `inventory.updated` webhook shape.
+
+        Depleted batches (`status` of `out_of_stock`) are not removed; they keep being
+        returned with zero quantities. Pass `status=in_stock` to exclude them.
 
         A record's `updated_at` advances after commit when any response-visible quantity
         changes, including shelf-level physical or pickable stock changes. Child changes
         may be coalesced, so this timestamp represents when the current parent projection
         became eligible for incremental sync rather than the exact child-event time.
 
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
+
         **Required scope:** `inventory:read`
       parameters:
         - name: ids
           in: query
           required: false
-          description: Batch ID lookup, comma-separated UUIDs.
+          description: Batch ID lookup, comma-separated Inventory UUIDs.
           schema:
             type: string
           example: "uuid1,uuid2"
         - name: sku
           in: query
           required: false
-          description: Search by product SKU (partial match, joins product table).
+          description: |
+            Filter by product SKU, **exact** match, comma-separated values.
+            Returns 404 if any SKU does not exist for this merchant (never silently ignored).
+            Use `sku_like` for partial matching.
+          schema:
+            type: string
+          example: "TEA-500,BEAN-1KG"
+        - name: sku_like
+          in: query
+          required: false
+          description: Filter by product SKU using a partial match (single value).
           schema:
             type: string
         - name: product_id
@@ -992,9 +1036,66 @@ paths:
         - name: warehouse
           in: query
           required: false
-          description: Filter by warehouse name, comma-separated names.
+          description: |
+            Filter by warehouse name, comma-separated names.
+            Returns 404 if any name does not exist, so a typo is never read as "no stock".
           schema:
             type: string
+        - name: warehouse_id
+          in: query
+          required: false
+          description: Filter by warehouse ID, comma-separated UUIDs.
+          schema:
+            type: string
+        - name: inventory_type
+          in: query
+          required: false
+          description: Filter by inventory type code, comma-separated. Returns 404 for an unknown code.
+          schema:
+            type: string
+          example: "GOOD,DEFECT"
+        - name: batch
+          in: query
+          required: false
+          description: Filter by batch number, exact match, comma-separated values.
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          description: Filter by batch status, comma-separated. Unsupported values return 422.
+          schema:
+            type: string
+            enum: [in_stock, out_of_stock, blocked]
+          example: "in_stock"
+        - name: expiration_date_min
+          in: query
+          required: false
+          description: Start of expiration date range (YYYY-MM-DD).
+          schema:
+            type: string
+            format: date
+        - name: expiration_date_max
+          in: query
+          required: false
+          description: End of expiration date range (YYYY-MM-DD).
+          schema:
+            type: string
+            format: date
+        - name: created_at_min
+          in: query
+          required: false
+          description: Start of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: End of created_at range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
         - name: updated_at_min
           in: query
           required: false
@@ -1014,50 +1115,7 @@ paths:
         - $ref: "#/components/parameters/Fields"
       responses:
         "200":
-          description: A paginated list of inventory records.
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/SuccessResponse"
-                  - type: object
-                    properties:
-                      data:
-                        type: array
-                        items:
-                          $ref: "#/components/schemas/Inventory"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "429":
-          $ref: "#/components/responses/RateLimited"
-
-  /inventories/{product_id}:
-    parameters:
-      - name: product_id
-        in: path
-        required: true
-        description: The product UUID to retrieve inventory for.
-        schema:
-          type: string
-          format: uuid
-
-    get:
-      operationId: getProductInventory
-      tags: [Inventories]
-      summary: Get inventory for a product
-      description: |
-        Returns all inventory records for a specific product across all warehouses.
-        Unlike other detail endpoints, this returns an **array** since a product
-        can have inventory in multiple warehouses.
-
-        **Required scope:** `inventory:read`
-      parameters:
-        - $ref: "#/components/parameters/Fields"
-      responses:
-        "200":
-          description: Inventory records for the product.
+          description: A paginated list of inventory batches.
           content:
             application/json:
               schema:
@@ -1074,7 +1132,193 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
+          description: |
+            A value in `sku` / `warehouse` / `inventory_type` could not be resolved.
+            `interpolations` names the reference, the field matched against, and every
+            unresolved value.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: record_not_found
+                interpolations:
+                  reference: warehouse
+                  field: name
+                  value: "Nowhere"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inventories/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: |
+          **The Inventory UUID** — the `data[].id` returned by the list endpoint.
+          A product ID is not accepted here; to get every batch of a product use
+          `GET /inventories?product_id=<uuid>` or `?sku=<sku>`.
+        schema:
+          type: string
+          format: uuid
+
+    get:
+      operationId: getInventory
+      tags: [Inventories]
+      summary: Get an inventory batch
+      description: |
+        Returns a single inventory batch by its own ID.
+
+        **Required scope:** `inventory:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: The inventory batch.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/Inventory"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /inventory_levels:
+    get:
+      operationId: listInventoryLevels
+      tags: [Inventories]
+      summary: List inventory levels
+      description: |
+        Returns inventory levels at the (product, warehouse) level — "how much of this SKU
+        can I sell from this warehouse". Each row aggregates every in-stock batch of that pair.
+
+        This is the REST counterpart of the `inventory.updated` webhook: **the shape and the
+        numbers are identical**, so the standard integration is "pull a full sync here, take
+        deltas from the webhook" and both can be handled by the same code path.
+
+        Incremental sync: `updated_at_min` / `updated_at_max` only decide **which groups are
+        returned**; they never restrict what is summed. A matched group always carries its
+        complete current level rather than a subtotal of the batches that happened to change,
+        so the response can be applied by overwrite.
+
+        A (product, warehouse) pair whose batches are all depleted is still returned, with zero
+        quantities and an `updated_at` marking when it hit zero. This is deliberate — otherwise a
+        drop to zero would never appear in an incremental result and the local level would stay
+        stuck at the last non-zero value.
+
+        Pagination: each row is an aggregate with no ID of its own, so the cursor is an
+        opaque ascending string over the `(product_id, warehouse_id)` key rather than the
+        `id DESC` used by other list endpoints. As always, send the returned `since_id` back
+        unchanged.
+
+        A malformed time parameter returns 422; it is never silently dropped, because a
+        misformatted `updated_at_min` would otherwise quietly degrade into a full scan
+        while the caller believes it received a delta.
+
+        For batch / expiration / inventory-type level detail use
+        [`GET /inventories`](#tag/inventories/get/inventories).
+
+        **Required scope:** `inventory:read`
+      parameters:
+        - name: sku
+          in: query
+          required: false
+          description: |
+            Filter by product SKU, **exact** match, comma-separated values.
+            Returns 404 if any SKU does not exist. Use `sku_like` for partial matching.
+          schema:
+            type: string
+        - name: sku_like
+          in: query
+          required: false
+          description: Filter by product SKU using a partial match (single value).
+          schema:
+            type: string
+        - name: product_id
+          in: query
+          required: false
+          description: Filter by product ID, comma-separated UUIDs.
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated. Returns 404 for an unknown name.
+          schema:
+            type: string
+        - name: warehouse_id
+          in: query
+          required: false
+          description: Filter by warehouse ID, comma-separated UUIDs.
+          schema:
+            type: string
+        - name: updated_at_min
+          in: query
+          required: false
+          description: |
+            Only return groups with a batch changed at or after this time (ISO 8601).
+            The quantities returned are still the group's complete level.
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Upper bound of the group change window (ISO 8601). Same semantics as `updated_at_min`.
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: A paginated list of inventory levels.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/InventoryLevel"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            A value in `sku` / `warehouse` could not be resolved. `interpolations` names
+            the reference, the field matched against, and every unresolved value.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: record_not_found
+                interpolations:
+                  reference: warehouse
+                  field: name
+                  value: "Nowhere"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1162,6 +1406,11 @@ paths:
         changes. Child changes may be coalesced, so this timestamp represents when the
         current parent projection became eligible for incremental sync rather than the
         exact child-event time.
+
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
 
         **Required scope:** `inbounds:read`
       parameters:
@@ -1270,6 +1519,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1533,6 +1784,11 @@ paths:
         Shipments are created by the system during the outbound flow
         (the Partners API does not create or modify them).
 
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
+
         **Required scope:** `shipments:read`
       parameters:
         - name: ids
@@ -1625,6 +1881,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1675,6 +1933,11 @@ paths:
         Returns a paginated list of return orders belonging to the authenticated
         merchant (header fields only, without items). Use the detail endpoint
         for line items.
+
+        A malformed date or time parameter returns 422; it is never silently dropped,
+        because a misformatted `updated_at_min` would otherwise quietly degrade into a
+        full scan while the caller believes it received a delta. Calendar-invalid dates
+        such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
 
         **Required scope:** `return_orders:read`
       parameters:
@@ -1761,6 +2024,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3274,35 +3539,90 @@ components:
 
     Inventory:
       type: object
-      description: Inventory level for a product at a specific warehouse.
+      description: |
+        One batch of stock. Its identity is the combination of product, warehouse,
+        inventory type, batch number, expiration date, manufacturing date, custom
+        attributes, and originating inbound — so a single (product, warehouse) pair may
+        have several records. For the aggregated sellable level see `InventoryLevel`
+        (`GET /inventory_levels`).
       properties:
         id:
           type: string
           format: uuid
-          description: Unique identifier of the inventory record.
+          description: Unique identifier of this inventory batch; this is what `GET /inventories/{id}` takes.
           example: "770e8400-e29b-41d4-a716-446655440002"
         product_id:
           type: string
           format: uuid
-          description: The product this inventory belongs to.
+          description: The product this batch belongs to.
+        sku:
+          type: string
+          description: Product SKU.
+          example: "TEA-500"
+        product_name:
+          type: string
+          description: Product name.
         warehouse_id:
           type: string
           format: uuid
-          description: The warehouse where this inventory is held.
+          description: The warehouse where this batch is held.
+        warehouse:
+          type: string
+          description: Warehouse name; the same value used by the `warehouse` query parameter and by document creation.
+          example: "Taipei"
+        inventory_type:
+          type: string
+          description: Inventory type code; the same vocabulary as order `items[].inventory_type`.
+          example: "GOOD"
+        status:
+          type: string
+          enum: [in_stock, out_of_stock, blocked]
+          description: |
+            Batch status. `out_of_stock` is a depleted historical batch (zero quantities,
+            never auto-deleted); `blocked` is manually locked and excluded from allocation.
+        batch:
+          type: string
+          nullable: true
+          description: Batch number; null when the product is not batch-managed.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        custom_attributes:
+          type: object
+          additionalProperties: true
+          description: |
+            Inventory custom attributes; the key schema comes from
+            `GET /inventory_attribute_definitions`. Order `items[].custom_attributes`
+            are keyed against this same set of definitions.
+        inbound_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The inbound this batch originated from; null when it was not created by receiving.
         available_quantity:
           type: integer
           description: |
-            Available quantity = pickable stock − allocated − held.
-            This is the quantity that is actually sellable when taking orders;
-            it is always less than or equal to `on_hand_quantity`.
+            Available (sellable) quantity = `pickable_quantity` − `allocated_quantity` −
+            `held_quantity`. **May be negative**: stock sitting in staging is not counted as
+            pickable, so allocating or holding it drives this below zero. That is a real
+            discrepancy signal and is deliberately not clamped — clamp with `max(0, ...)`
+            yourself before pushing to a storefront.
           example: 120
+        pickable_quantity:
+          type: integer
+          description: Pickable on-hand quantity; excludes staging (includes picking carts and other carriers).
+          example: 150
         on_hand_quantity:
           type: integer
-          description: |
-            Total physical on-hand quantity (sum across all shelf locations),
-            including staging and before deducting allocated / held. The difference
-            from `available_quantity` can include staging, allocated, and held stock.
-          example: 150
+          description: Total physical on-hand quantity across all shelf locations, **including** staging, before deducting allocated / held.
+          example: 170
         allocated_quantity:
           type: integer
           description: Quantity hard-allocated to fulfillments.
@@ -3318,7 +3638,7 @@ components:
         updated_at:
           type: string
           format: date-time
-          description: Timestamp when the inventory record was last updated.
+          description: Last update timestamp; shelf-level quantity changes advance it too (used for incremental sync).
 
     Inbound:
       type: object
@@ -4311,8 +4631,9 @@ components:
             header and line items; call `GET /inbounds/{id}` for receiving
             detail), shipment.shipped / shipment.status_changed → Shipment
             (`data.status` carries the latest tracking status), inventory.updated →
-            InventoryLevel (aggregated product + warehouse level snapshot;
-            no corresponding GET endpoint), return_receipt.verified /
+            InventoryLevel (aggregated product + warehouse level snapshot, identical to a
+            row of `GET /inventory_levels` so the two reconcile directly),
+            return_receipt.verified /
             return_order.received → ReturnOrderEvent (return-order header + item
             aggregates; `data.id` is the return order ID and receipt events also
             carry `data.return_receipt_id`).
@@ -4326,32 +4647,44 @@ components:
     InventoryLevel:
       type: object
       description: |
-        Event payload of the `inventory.updated` webhook: the current inventory
-        level snapshot for a (product, warehouse) pair. For backward compatibility,
-        `on_hand_quantity` remains pickable on-hand and excludes staging;
-        `physical_on_hand_quantity` is the physical total including staging.
-        `available_quantity` excludes staging, allocated, and held stock.
-        Delivered debounced; idempotent under at-least-once — receivers should
-        overwrite with the latest values, never accumulate.
+        The current aggregated inventory level for a (product, warehouse) pair.
+        The same shape serves as both the `inventory.updated` webhook payload and each row
+        of `GET /inventory_levels` — the numbers come from the same code, so the two can be
+        reconciled directly against each other.
+
+        Quantity vocabulary matches `Inventory` exactly: `on_hand_quantity` is physical
+        on-hand including staging, `pickable_quantity` excludes staging, and
+        `available_quantity` is the sellable quantity.
+
+        The webhook is delivered debounced and is idempotent under at-least-once delivery —
+        receivers should overwrite with the latest values, never accumulate.
       properties:
         product_id:
           type: string
           format: uuid
           description: Product ID.
-        product_sku:
+        sku:
           type: string
           description: Product SKU.
+        product_name:
+          type: string
+          description: Product name.
         warehouse_id:
           type: string
           format: uuid
           description: Warehouse ID.
+        warehouse:
+          type: string
+          description: Warehouse name.
         available_quantity:
           type: integer
-          description: Sellable quantity (pickable stock − allocated − held); excludes staging stock.
-        on_hand_quantity:
+          description: |
+            Sellable quantity (`pickable_quantity` − allocated − held); excludes staging stock.
+            May be negative, exactly as in `Inventory.available_quantity`.
+        pickable_quantity:
           type: integer
-          description: Pickable on-hand quantity; excludes staging stock (legacy v1 field).
-        physical_on_hand_quantity:
+          description: Pickable on-hand quantity; excludes staging stock.
+        on_hand_quantity:
           type: integer
           description: Total physical on-hand quantity across all shelf locations, including staging.
         allocated_quantity:
@@ -4360,6 +4693,14 @@ components:
         held_quantity:
           type: integer
           description: Held quantity.
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Latest update timestamp across the group's batches, **including depleted ones**.
+            When a pair drops to zero this is the moment it happened — precisely the change an
+            incremental consumer needs to see. Only a pair that never held any batch is `null`.
 
     ReturnOrderEvent:
       description: |

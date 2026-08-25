@@ -34,7 +34,7 @@ Do not trigger a refund or financial settlement solely because a Return Order is
 
 ## Synchronization guidance
 
-- There is currently no Return Order webhook in the documented event list.
-- Poll Return Orders with `updated_at_min`, an overlap window, and ID/`updated_at` deduplication.
+- Subscribe to `return_receipt.verified` and `return_order.received` for progress signals. Both deliver a ReturnOrderEvent: return-order header plus item aggregates, with `data.id` set to the return order ID. The receipt event adds `data.return_receipt_id`; fetch `GET /return_orders/{id}` for the itemized receipt breakdown.
+- Still poll Return Orders with `updated_at_min`, an overlap window, and ID/`updated_at` deduplication. The two events do not cover every intermediate state.
 - Expect aggregate quantities to be corrected backward as well as forward.
 - Preserve unexpected/unmatched actual return items instead of forcing them onto planned lines by SKU alone.

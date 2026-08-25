@@ -32,15 +32,17 @@ Do not acknowledge an ambiguous write as either success or failure until reconci
 
 - Model GoWarehouse as the source for warehouse availability.
 - Store snapshots by Product and Warehouse, including the source timestamp.
+- Seed the initial full sync from `GET /inventory_levels`, then take deltas from `inventory.updated`. The two share one shape and one calculation, so the same apply path handles both.
 - Apply `inventory.updated` by overwrite, never by addition.
-- Schedule a complete or incremental snapshot reconciliation to recover missed/coalesced events.
-- Keep on-hand, available, allocated, and held meanings distinct when the response exposes them.
+- Reconcile by polling `GET /inventory_levels` with `updated_at_min`. That filter selects which groups come back; each one still carries its complete current level, so overwrite stays correct.
+- Expect a depleted (product, warehouse) pair to come back with zero quantities rather than disappear. That is how a drop to zero reaches you.
+- Keep on-hand, pickable, available, allocated, and held meanings distinct. `on_hand_quantity` includes staging stock that is physically in the building but not yet pickable.
 
 ## Incremental polling loop
 
 1. Load the last committed checkpoint.
 2. Subtract a small overlap interval to derive `updated_at_min`, then capture a fixed `updated_at_max` before the first request.
-3. Build the first request with that fixed time window and the workflow's stable filters, without `since_id`.
+3. Build the first request with that fixed time window and the workflow's stable filters, without `since_id`. Send ISO 8601 values; a malformed one returns 422 instead of being silently ignored, so never read that response as "no changes".
 4. Upsert each page idempotently by GoWarehouse ID, accepting newer `updated_at` values.
 5. While `has_more` is true, require a non-empty response `since_id` and request the next page with every parameter unchanged except that cursor.
 6. Advance the checkpoint to the fixed `updated_at_max` only after the final page commits successfully.
