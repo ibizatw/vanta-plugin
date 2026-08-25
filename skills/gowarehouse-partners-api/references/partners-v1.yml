@@ -6,6 +6,27 @@ info:
   description: |
     API for merchants to integrate their own systems (ERP, e-commerce) with GoWarehouse WMS.
 
+    ## Accelerate integration with the AI skill (optional)
+
+    Install the official
+    [`gowarehouse-partners-api`](https://github.com/ibizatw/vanta-plugin) skill in
+    Codex, Claude Code, or another compatible skill-based agent:
+
+    ```bash
+    npx skills add ibizatw/vanta-plugin --skill gowarehouse-partners-api
+    ```
+
+    Start a new agent session after installation. In Codex, explicitly invoke
+    `$gowarehouse-partners-api`; in Claude Code, invoke `/gowarehouse-partners-api`.
+    You can also ask about GoWarehouse Partners API integration design, code
+    generation, review, or debugging.
+
+    Recommendations:
+
+    - The skill follows the current Partners API v1 OpenAPI contract. Use `/api/partners/v1` for new integrations; do not use it to design a legacy API integration.
+    - Explaining, designing, generating, or reviewing code does not require a GoWarehouse token. Live API calls still require a Bearer token issued by an Admin Integration with the correct scopes.
+    - Store the token in an environment variable or secrets manager. Never paste it into a prompt or put it in source code, logs, or version control.
+
     ## Authentication
 
     All requests must include a Bearer token in the `Authorization` header:
