@@ -34,6 +34,7 @@ Help developers build reliable merchant integrations against the public GoWareho
 - Keep `Inbound` planned quantities separate from `Receipt` actual quantities. `received` and `done` have different meanings.
 - Keep `ReturnOrder` plans separate from `ReturnReceipt` facts and the later sales-return Inbound. `received` does not mean returned stock is available.
 - Treat inventory responses as snapshots. Do not infer a write endpoint or reconstruct available quantity from unrelated fields.
+- Keep the two inventory altitudes distinct. `GET /inventories` is per batch; `GET /inventory_levels` is the aggregated (product, warehouse) level and is what `inventory.updated` mirrors.
 - Distinguish commands exposed by Partners API from warehouse transitions that can only be observed through reads or webhooks.
 
 ## Generate production-ready clients

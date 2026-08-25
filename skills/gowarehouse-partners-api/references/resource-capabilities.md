@@ -6,7 +6,8 @@ Confirm the current endpoint and fields in OpenAPI. Do not extrapolate write cap
 |---|---|---|---|
 | Products | List, get | Create, update, delete when allowed | `products:read`, `products:write` |
 | Product attribute definitions | List | None | `products:read` |
-| Inventories | List, get inventory for a product | None | `inventory:read` |
+| Inventories | List batches, get one batch by its ID | None | `inventory:read` |
+| Inventory levels | List aggregated (product, warehouse) levels | None | `inventory:read` |
 | Inventory attribute definitions | List | None | `inventory:read` |
 | Orders | List, get | Create, update while editable, cancel while cancelable | `orders:read`, `orders:write` |
 | Inbounds | List, get with receiving detail | Create, update while editable, cancel while cancelable | `inbounds:read`, `inbounds:write` |
@@ -36,4 +37,6 @@ Confirm the current endpoint and fields in OpenAPI. Do not extrapolate write cap
 - Inbound creation records an expected arrival. Receipt scanning and putaway happen in warehouse workflows.
 - Shipment and Return Order resources are currently observational in v1.
 - Inventory is observational. Change inventory through the appropriate documented warehouse process, never by inventing a direct quantity update.
+- Pick the right inventory altitude. `GET /inventories` returns one row per batch, keyed by batch number, expiration date, manufacturing date, inventory type, custom attributes, and originating inbound; `GET /inventory_levels` returns one aggregated row per (product, warehouse). Summing batch rows yourself when you only need sellable quantity is a bug waiting to happen.
+- `GET /inventories/{id}` takes the Inventory ID from the list response, not a product ID. Use `GET /inventories?product_id=<uuid>` (or `?sku=`) for every batch of one product.
 - Webhooks notify selected changes but do not replace periodic reconciliation.

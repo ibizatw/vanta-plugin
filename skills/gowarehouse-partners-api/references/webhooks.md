@@ -10,6 +10,8 @@ Confirm the current list in OpenAPI before generating code. The current v1 event
 - `shipment.shipped`
 - `shipment.status_changed`
 - `inventory.updated`
+- `return_receipt.verified`
+- `return_order.received`
 
 An integration can own at most one webhook subscription. Updating `events` replaces the complete subscribed list. The secret is fully returned only when created or regenerated; later reads return a masked value.
 
@@ -47,7 +49,9 @@ Delivery is at-least-once and unordered. Documented retry delays are approximate
 - `order.*` carries an Order shape with items.
 - `inbound.completed` omits Receipt detail; fetch `GET /inbounds/{id}` when actual receiving batches are required.
 - `shipment.*` carries the latest Shipment shape.
-- `inventory.updated` is a debounced product-plus-warehouse sellable-level snapshot. Multiple changes coalesce; overwrite the local snapshot instead of adding it as a quantity delta.
+- `inventory.updated` is a debounced product-plus-warehouse level snapshot, identical in shape and numbers to a row of `GET /inventory_levels`. Multiple changes coalesce; overwrite the local snapshot instead of adding it as a quantity delta.
+- `return_receipt.verified` and `return_order.received` both carry a ReturnOrderEvent: the return-order header plus item aggregates, without the per-receipt breakdown. `data.id` is the return order ID in both cases; the receipt event adds `data.return_receipt_id`. Call `GET /return_orders/{id}` when you need the itemized receipt detail.
+- Its quantity vocabulary is shared with `Inventory`: `on_hand_quantity` is physical stock including staging, `pickable_quantity` excludes staging, and `available_quantity` is what is sellable. `available_quantity` can be negative; clamp it yourself before publishing to a storefront.
 
 ## Always reconcile
 
@@ -59,7 +63,9 @@ Webhooks do not cover every intermediate state or resource. Run periodic increme
 | Allocation/processing/partial shipment | Poll Orders | Repeat overlapping poll |
 | Carrier progress | Shipment webhook | Poll Shipments |
 | Receiving completed | Inbound webhook | Fetch Inbound detail and poll updates |
-| Return progress | Poll Return Orders | Repeat overlapping poll |
-| Sellable inventory | `inventory.updated` snapshot | Periodic Inventory snapshot |
+| Return progress | `return_receipt.verified` / `return_order.received` | Poll Return Orders by `updated_at_min` |
+| Sellable inventory | `inventory.updated` snapshot | Poll `GET /inventory_levels` by `updated_at_min` |
 
 Store the last successful reconciliation checkpoint separately from the last received webhook.
+
+Every v1 list endpoint validates its date and time filters: a malformed `updated_at_min` returns 422 rather than being silently dropped. Treat that 422 as a bug in your own formatting, never as an empty result — and do not advance the checkpoint on it.
