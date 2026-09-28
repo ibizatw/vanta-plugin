@@ -2,18 +2,21 @@
 
 Confirm the current endpoint and fields in OpenAPI. Do not extrapolate write capabilities from a readable resource.
 
+Credentials issued before scopes were renamed may still hold `inventory:read`, `shipments:read` or `webhooks:manage`; the API keeps honouring them, but request the current names for new integrations.
+
 | Resource | Read operations | Write operations | Required scope family |
 |---|---|---|---|
 | Products | List, get | Create, update, delete when allowed | `products:read`, `products:write` |
 | Product attribute definitions | List | None | `products:read` |
-| Inventories | List batches, get one batch by its ID | None | `inventory:read` |
-| Inventory levels | List aggregated (product, warehouse) levels | None | `inventory:read` |
-| Inventory attribute definitions | List | None | `inventory:read` |
+| Inventories | List batches, get one batch by its ID | None | `inventories:read` |
+| Inventory levels | List aggregated (product, warehouse) levels | None | `inventories:read` |
+| Inventory attribute definitions | List | None | `inventories:read` |
 | Orders | List, get | Create, update while editable, cancel while cancelable | `orders:read`, `orders:write` |
 | Inbounds | List, get with receiving detail | Create, update while editable, cancel while cancelable | `inbounds:read`, `inbounds:write` |
-| Shipments | List, get | None | `shipments:read` |
+| Order invoices and credit notes | List, get | Create, update and delete drafts, issue, void, record credit notes | `orders:read`, `orders:write` |
+| Shipments | List, get | None | `orders:read` |
 | Return orders | List, get with items and receipts | None | `return_orders:read` |
-| Webhooks | List, get | Create, update, delete, regenerate secret, test | `webhooks:manage` |
+| Webhooks | List, get, test | Create, update, delete, regenerate secret | `webhooks:read`, `webhooks:write`, plus the read scope of every subscribed event (see `webhooks.md`) |
 
 ## Public identifiers
 

@@ -4,6 +4,7 @@ info:
   title: GoWarehouse Partners API
   version: 1.0.0
   description: |
+    Merchant App online/offline grants can use every formal Partners endpoint by scope; online requests also check live user permission. Organization Apps use WCS and cannot cross API families.
     API for merchants to integrate their own systems (ERP, e-commerce) with GoWarehouse WMS.
 
     ## Accelerate integration with the AI skill (optional)
@@ -23,7 +24,7 @@ info:
 
     Recommendations:
 
-    - The skill follows the current Partners API v1 OpenAPI contract. Use `/api/partners/v1` for new integrations; do not use it to design a legacy API integration.
+    - For new integrations, use the [2026-09 documentation](/partners/docs/en/2026-09). The skill below targets v1; existing v1 integrations continue to use `/api/partners/v1`.
     - Explaining, designing, generating, or reviewing code does not require a GoWarehouse token. Live API calls still require a Bearer token issued by an Admin Integration with the correct scopes.
     - Store the token in an environment variable or secrets manager. Never paste it into a prompt or put it in source code, logs, or version control.
 
@@ -37,6 +38,30 @@ info:
 
     Tokens are issued per-integration and scoped to a single merchant.
     Each token carries a set of **scopes** that determine which endpoints it can access.
+
+    ## API Versions
+
+    Formal Partners API tokens are scoped to a merchant and permissions, and work with `v1` and supported dated releases.
+    Select the API version in each request URL. After compatibility testing, upgrade by switching URLs without recreating the Integration or issuing a new token.
+    Unsupported versions or endpoints return 404 without automatic fallback.
+    Legacy tokens only work on their corresponding legacy paths. Mixing formal and legacy surfaces, or different legacy versions, returns 403 `api_version_mismatch`.
+    API responses for recognized routes include `X-GW-API-Version`, set to the version in the request path.
+
+    The unversioned documentation entry opens the latest stable release. Use a versioned URL to pin documentation, such as
+    `/partners/docs/en/2026-09` or `/partners/docs/en/v1`.
+
+    ### Webhook Versions
+
+    Each webhook selects its event format independently through its own `api_version`, including test events. The API URL used to manage it does not change that selection.
+    When creating a subscription through the API, omitting `api_version` defaults to `v1`. On update, omission or `null` preserves the existing value.
+    Select `v1`, `2026-09`, or `2026-10` in the admin panel or through a webhook PATCH/PUT request without changing tokens, secrets, or recreating the subscription.
+    Merchant-level webhooks without an Integration can also select a version independently. Legacy integration webhooks only support `v1`.
+    Existing subscriptions retain their original event version and are not upgraded automatically.
+
+    Confirm receiver support before changing the subscription version. Changes affect only events created afterward.
+    The version and payload are saved when each event is created. Automatic retries and manual redelivery keep the original version and body without reserialization.
+    The body's `api_version` matches the delivery's `X-GW-API-Version` header. Receivers must parse by version and deduplicate by `event_id`.
+    Consult the Webhook sections for the selected event version for the complete contract.
 
     ## Data Structure Conventions
 
@@ -119,6 +144,37 @@ info:
     - `X-RateLimit-Limit` header (the limit per window).
     - `X-RateLimit-Remaining` header (`0` when throttled).
 
+    ### Daily allowance
+
+    Each merchant has a default allowance of **10,000 requests per day**, shared by all its
+    integration tokens, Partners endpoints and versions (including legacy). The allowance
+    resets at midnight in the organization's timezone. Approved merchant-specific limits may differ.
+    Requests count after authentication, IP and version checks, including subsequent scope or
+    business errors. Invalid credentials, IP/version rejections and requests rejected by the
+    per-second, per-minute or daily limit do not consume the daily allowance.
+
+    By default, requests are rejected with `429` once the allowance is exhausted, using
+    `message: rate_limit_exceeded`, `details.period: day`, `details.scope: merchant` and
+    `details.reset_at` containing the next reset time in ISO 8601 format. Respect `Retry-After`,
+    or contact the service team for a temporary increase for initial synchronization or backfills.
+    Reads and writes share the allowance; use webhooks and incremental synchronization to
+    prevent polling from exhausting the day's allowance.
+
+    Responses that complete the daily quota check include:
+    - `GW-API-Quota-Limit`: the merchant's daily allowance.
+    - `GW-API-Quota-Used`: requests counted today.
+    - `GW-API-Quota-Remaining`: remaining requests, floored at zero.
+    - `GW-API-Quota-Reset`: the next reset time in Unix seconds.
+    - `GW-API-Quota-Mode`: `enforce` rejects excess requests; the explicit `observe` override
+      counts without rejecting; `unavailable` allows requests while counting is unavailable
+      and omits Used/Remaining headers.
+
+    This is approximate fair-use protection, not an exact billing ledger. Concurrent requests
+    may cause small overages (for example, 10,010 requests), but subsequent requests that see
+    an exhausted allowance are rejected. Do not rely on this overage. Availability takes
+    priority during counter-service failures; requests may go uncounted, and lost counter
+    data may restart the day's count.
+
     ## Error Handling
 
     All error responses follow a consistent format:
@@ -143,7 +199,7 @@ info:
     | 401         | `integration_inactive` | The integration exists but has been deactivated.    |
     | 403         | `insufficient_scope`   | The token lacks the required scope for this action. |
     | 403         | `ip_restricted`        | The source IP is not in this integration's IP allowlist. |
-    | 403         | `api_version_mismatch` | The token's bound API version does not match this endpoint's version. |
+    | 403         | `api_version_mismatch` | The credential surface does not match this endpoint (formal/legacy or different legacy versions). |
     | 404         | `record_not_found`     | The requested resource does not exist or is not accessible. |
     | 422         | `validation_failed`    | Input validation failed. See `errors` for details.  |
     | 429         | `rate_limit_exceeded`  | Too many requests. Respect the `Retry-After` header.|
@@ -166,11 +222,18 @@ tags:
       Manage outbound orders.
 
       **Required scopes:** `orders:read` (GET), `orders:write` (POST/PATCH/cancel)
+  - name: Contact Addresses
+    description: |
+      Manage the merchant's contact address book (saved receiver addresses).
+      The `code` here is exactly what `contact_address_code` matches when
+      creating an order. Deletion is not exposed.
+
+      **Required scopes:** `contact_addresses:read` (GET), `contact_addresses:write` (POST/PATCH)
   - name: Inventories
     description: |
       Read-only access to inventory levels across warehouses.
 
-      **Required scope:** `inventory:read`
+      **Required scope:** `inventories:read`
   - name: Inbounds
     description: |
       Manage inbound receipts (inbound shipment notices).
@@ -179,18 +242,36 @@ tags:
   - name: Shipments
     description: |
       Read-only access to shipments (outbound parcels / logistics tracking).
+      Shipments are order fulfilment data and, as in the backoffice, live under
+      `orders`. Credentials issued before the rename may still use
+      `shipments:read` for the endpoints in this section.
 
-      **Required scope:** `shipments:read`
+      **Required scope:** `orders:read`
   - name: ReturnOrders
     description: |
       Read-only access to return orders.
 
       **Required scope:** `return_orders:read`
+  - name: Shipping Types
+    description: |
+      Read-only access to the merchant's installed shipping types — the `shipping_type`
+      codes accepted when creating orders.
+
+      **Required scope:** `orders:read`
   - name: Webhooks
     description: |
       Manage webhook event subscriptions (event push).
 
-      **Required scope:** `webhooks:manage`
+      **Required scopes:** `webhooks:read` (GET, test), `webhooks:write` (POST/PATCH/DELETE, regenerate_secret)
+
+      Delivering an event hands its data to the subscriber, so the integration must also
+      hold the read scope for every subscribed event: `orders:read` for `order.*` and
+      `shipment.*`, `inbounds:read` for `inbound.completed`, `inventories:read` for
+      `inventory.updated`, and `return_orders:read` for `return_receipt.verified` and
+      `return_order.received`. Creating or changing `events` without it returns
+      `403 insufficient_scope` with the missing scopes in `interpolations.scopes`. If a
+      read scope is later removed, the matching events stop being delivered while the
+      subscription stays in place.
 
 paths:
   # ---------------------------------------------------------------------------
@@ -535,16 +616,30 @@ paths:
       tags: [Products]
       summary: Delete a product
       description: |
-        Deletes a product from the merchant's catalog.
+        Deletes a product from the merchant's catalog. The deletion is
+        irreversible from the API: the product is retired rather than physically
+        removed, so existing orders, inbounds, inventory, serial numbers, bundles
+        and audit history keep resolving to it.
 
-        Only products that have not yet been referenced by any workflow can be
-        deleted. Once a product has inventory, order, inbound, bundle, or serial
-        number history, deletion is rejected (to avoid cascading away that history).
+        A product that is still a component of a bundle which has not itself been
+        deleted cannot be retired: a bundle silently losing a component would change
+        the shipped quantity of every order placed with that bundle. Such a request
+        is rejected with `422 product_referenced_by_bundle` and names the bundles —
+        remove the product from them (or delete those bundles) and retry.
+
+        After deletion the product no longer appears in `GET /products`,
+        `GET /products/{id}` and `PATCH /products/{id}` return `404`, and the
+        product cannot be referenced by new orders or inbounds (its SKU is
+        treated as unknown). The SKU and barcodes are released: a new product may
+        be created with the same SKU.
+
+        The operation is idempotent: deleting an already-deleted product returns
+        `200` again and does not create a second audit entry.
 
         **Required scope:** `products:write`
       responses:
         "200":
-          description: Product deleted successfully.
+          description: Product deleted (retired). Also returned when the product was already deleted.
           content:
             application/json:
               schema:
@@ -557,21 +652,558 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           description: |
-            The product is referenced by inventory / orders / inbounds / bundles /
-            serial numbers and cannot be deleted (`product_not_deletable`).
+            The product is still a component of one or more bundles that have not
+            been deleted (`product_referenced_by_bundle`). `interpolations` carries
+            how many bundles reference it (`count`) and the first few bundle names
+            (`bundles`, at most 5).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
               example:
                 success: false
-                message: product_not_deletable
+                message: "product_referenced_by_bundle"
+                interpolations:
+                  count: 2
+                  bundles: "Mid-Autumn Gift Box, Starter Pack"
         "429":
           $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # Orders
   # ---------------------------------------------------------------------------
+  /orders/{order_id}/invoices/{invoice_id}/credit_notes:
+    parameters:
+      - {name: order_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: invoice_id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      operationId: listOrderInvoiceCreditNotes
+      tags: [Orders]
+      summary: List credit notes
+      description: >-
+        Required scope orders:read. Results ordered by id descending. Keep filters unchanged across cursor pages.
+      parameters:
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: since_id, in: query, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Confirmed credit note records
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/OrderInvoiceCreditNote'
+                      has_more: {type: boolean}
+                      since_id: {type: string, format: uuid, nullable: true}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422':
+          description: Invalid input, changed replay, currency mismatch, invalid invoice state or exceeded credit budget. No mutation is committed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+    post:
+      operationId: createOrderInvoiceCreditNote
+      tags: [Orders]
+      summary: Register a confirmed credit note
+      description: >-
+        Register externally confirmed monetary credits only; does not contact a provider, refund a payment, or change inventory. Original invoice must be issued with complete monetary details. Currency and original line IDs must match. Cumulative net, tax and total credits cannot exceed the original invoice or any credited line. The original invoice remains issued even when fully credited; invoices with credits cannot be voided. Credits are immutable. The same (invoice, provider, external_id) and identical normalized input return the existing record; a changed replay returns 422. Concurrent submissions are serialized. Required scope: orders:write. Integration and online/offline App tokens follow the same order, merchant, warehouse and live permission boundaries as invoices.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceCreditNoteInput'
+      responses:
+        '200':
+          description: Confirmed credit note records
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoiceCreditNote'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422':
+          description: Invalid input, changed replay, currency mismatch, invalid invoice state or exceeded credit budget. No mutation is committed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /orders/{order_id}/invoices/{invoice_id}/credit_notes/{id}:
+    parameters:
+      - {name: order_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: invoice_id, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      operationId: getOrderInvoiceCreditNote
+      tags: [Orders]
+      summary: Read a confirmed credit note
+      description: Requires orders:read. Credit note must belong to the scoped original invoice.
+      responses:
+        '200':
+          description: Confirmed credit note
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/OrderInvoiceCreditNote'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /orders/{order_id}/invoices:
+    parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Order UUID, scoped to the token merchant.
+    get:
+      operationId: listOrderInvoices
+      tags:
+        - Orders
+      summary: List order invoices
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        **Required scope:** `orders:read`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/OrderInvoice'
+                      has_more:
+                        type: boolean
+                      since_id:
+                        type: string
+                        nullable: true
+                        format: uuid
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      parameters:
+        - name: page_size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: since_id
+          in: query
+          description: Opaque continuation UUID from the previous response. Results are ordered by id descending.
+          schema:
+            type: string
+            format: uuid
+    post:
+      operationId: createOrderInvoice
+      tags:
+        - Orders
+      summary: Create an invoice draft
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        Flat JSON body. All operations on an existing invoice require its latest integer lock_version. A stale
+        version returns 422 stale_operation_version; fetch the record and reconcile before retrying. Successful
+        mutations append an order audit entry and a Partners API log.
+
+
+        **Required scope:** `orders:write`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceDraftInput'
+  /orders/{order_id}/invoices/{id}:
+    parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Order UUID, scoped to the token merchant.
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Invoice UUID belonging to this order.
+    get:
+      operationId: getOrderInvoice
+      tags:
+        - Orders
+      summary: Get an invoice
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        **Required scope:** `orders:read`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    patch:
+      operationId: updateOrderInvoice
+      tags:
+        - Orders
+      summary: Edit an invoice draft
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        Flat JSON body. All operations on an existing invoice require its latest integer lock_version. A stale
+        version returns 422 stale_operation_version; fetch the record and reconcile before retrying. Successful
+        mutations append an order audit entry and a Partners API log.
+
+
+        **Required scope:** `orders:write`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceUpdateInput'
+    delete:
+      operationId: deleteOrderInvoice
+      tags:
+        - Orders
+      summary: Delete an invoice draft
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        Flat JSON body. All operations on an existing invoice require its latest integer lock_version. A stale
+        version returns 422 stale_operation_version; fetch the record and reconcile before retrying. Successful
+        mutations append an order audit entry and a Partners API log.
+
+
+        **Required scope:** `orders:write`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceVersionInput'
+  /orders/{order_id}/invoices/{id}/issue:
+    parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Order UUID, scoped to the token merchant.
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Invoice UUID belonging to this order.
+    post:
+      operationId: issueOrderInvoice
+      tags:
+        - Orders
+      summary: Record external issuance
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        Flat JSON body. All operations on an existing invoice require its latest integer lock_version. A stale
+        version returns 422 stale_operation_version; fetch the record and reconcile before retrying. Successful
+        mutations append an order audit entry and a Partners API log.
+
+
+        **Required scope:** `orders:write`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceIssueInput'
+  /orders/{order_id}/invoices/{id}/void:
+    parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Order UUID, scoped to the token merchant.
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Invoice UUID belonging to this order.
+    post:
+      operationId: voidOrderInvoice
+      tags:
+        - Orders
+      summary: Record external voiding
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment
+        status. There is no invoice webhook or automatic provider synchronization.
+
+
+        Flat JSON body. All operations on an existing invoice require its latest integer lock_version. A stale
+        version returns 422 stale_operation_version; fetch the record and reconcile before retrying. Successful
+        mutations append an order audit entry and a Partners API log.
+
+
+        **Required scope:** `orders:write`
+      responses:
+        '200':
+          description: Invoice records. Delete returns the deleted draft snapshot.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderInvoice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: >-
+            Invalid parameters, invalid state/field validation, or stale_operation_version. No mutation is
+            committed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInvoiceVoidInput'
+
   /orders:
     get:
       operationId: listOrders
@@ -714,8 +1346,11 @@ paths:
                         `country_code` / `state` / `city` / `district` / `postal_code` /
                         `address`): only fields absent or blank in the request are filled;
                         values provided inline win field by field.
+                        Note the address book's `receiver_phone` maps to the order's `phone`.
                         Returns 404 `contact_address_not_found` when the code
                         cannot be resolved.
+                        Use `GET /contact_addresses` to discover available codes, or
+                        `POST /contact_addresses` to create your own.
                     items:
                       type: array
                       minItems: 1
@@ -727,7 +1362,7 @@ paths:
               phone: "0912345678"
               address: "123 Main St, Taipei"
               warehouse: "Taipei Warehouse"
-              shipping_type: "TCAT"
+              shipping_type: "tcat"
               sales_channel: "Web Store"
               total_amount: "600.00"
               currency: "TWD"
@@ -861,6 +1496,11 @@ paths:
         (e.g., `pending`). Orders that have progressed beyond the editable stage
         will return a `403` with `order_not_editable`.
 
+        Exception: a request whose body contains only invoice instruction fields
+        (`buyer_*`, `carrier_type`, `carrier_id`, `donation_code`) and no `items` is
+        accepted even when the order is no longer editable or shares a fulfillment,
+        because these fields never affect fulfillment. Canceled orders still return `403`.
+
         **Required scope:** `orders:write`
       requestBody:
         required: true
@@ -981,8 +1621,8 @@ paths:
         Within the same (product, warehouse) pair, any difference in batch number,
         expiration date, manufacturing date, inventory type, or custom attributes makes a
         separate batch, so several records are returned. The `batch`, `expiration_date`,
-        `manufacturing_date`, `inventory_type`, `custom_attributes`, and `inbound_id`
-        fields are what distinguish them — and they are the same dimensions order
+        `manufacturing_date`, `inventory_type`, and `custom_attributes` fields are what
+        distinguish them — and they are the same dimensions order
         `items[]` use for allocation.
 
         If you only need "how much of this SKU can I sell from this warehouse", use
@@ -1002,7 +1642,7 @@ paths:
         full scan while the caller believes it received a delta. Calendar-invalid dates
         such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
 
-        **Required scope:** `inventory:read`
+        **Required scope:** `inventories:read`
       parameters:
         - name: ids
           in: query
@@ -1017,6 +1657,8 @@ paths:
           description: |
             Filter by product SKU, **exact** match, comma-separated values.
             Returns 404 if any SKU does not exist for this merchant (never silently ignored).
+            Deleted products are treated as non-existent here as well, so a SKU that only
+            belongs to a deleted product returns 404 rather than its leftover inventory.
             Use `sku_like` for partial matching.
           schema:
             type: string
@@ -1172,7 +1814,7 @@ paths:
       description: |
         Returns a single inventory batch by its own ID.
 
-        **Required scope:** `inventory:read`
+        **Required scope:** `inventories:read`
       parameters:
         - $ref: "#/components/parameters/Fields"
       responses:
@@ -1202,8 +1844,15 @@ paths:
       tags: [Inventories]
       summary: List inventory levels
       description: |
-        Returns inventory levels at the (product, warehouse) level — "how much of this SKU
-        can I sell from this warehouse". Each row aggregates every in-stock batch of that pair.
+        Returns inventory levels at the (product, warehouse, inventory_type) level — "how much
+        of this SKU, of this type, can I sell from this warehouse". Each row aggregates the
+        batches of that triple. Sellable fields count only `status=in_stock`; physical
+        `on_hand_quantity` also includes manually blocked stock.
+
+        **Types are never mixed and `blocked` stock is never counted as sellable.** Allocation
+        matches on inventory type and skips manually locked stock, so summing it into a
+        sellable number would systematically overstate availability. Blocking does not make
+        physical stock disappear, so it remains in `on_hand_quantity`.
 
         This is the REST counterpart of the `inventory.updated` webhook: **the shape and the
         numbers are identical**, so the standard integration is "pull a full sync here, take
@@ -1219,10 +1868,11 @@ paths:
         drop to zero would never appear in an incremental result and the local level would stay
         stuck at the last non-zero value.
 
-        Pagination: each row is an aggregate with no ID of its own, so the cursor is an
-        opaque ascending string over the `(product_id, warehouse_id)` key rather than the
-        `id DESC` used by other list endpoints. As always, send the returned `since_id` back
-        unchanged.
+        Pagination: each row is an aggregate with no ID of its own, so the cursor is an opaque
+        ascending string over the `(product_id, warehouse_id, inventory_type_id)` key rather than
+        the `id DESC` used by other list endpoints. As always, send the returned `since_id` back
+        unchanged; a cursor that cannot be decoded returns 422 rather than silently restarting
+        from the first page.
 
         A malformed time parameter returns 422; it is never silently dropped, because a
         misformatted `updated_at_min` would otherwise quietly degrade into a full scan
@@ -1231,14 +1881,16 @@ paths:
         For batch / expiration / inventory-type level detail use
         [`GET /inventories`](#tag/inventories/get/inventories).
 
-        **Required scope:** `inventory:read`
+        **Required scope:** `inventories:read`
       parameters:
         - name: sku
           in: query
           required: false
           description: |
             Filter by product SKU, **exact** match, comma-separated values.
-            Returns 404 if any SKU does not exist. Use `sku_like` for partial matching.
+            Returns 404 if any SKU does not exist; deleted products count as non-existent, so a
+            reused SKU never returns the old product's leftover inventory.
+            Use `sku_like` for partial matching.
           schema:
             type: string
         - name: sku_like
@@ -1265,6 +1917,13 @@ paths:
           description: Filter by warehouse ID, comma-separated UUIDs.
           schema:
             type: string
+        - name: inventory_type
+          in: query
+          required: false
+          description: Filter by inventory type code, comma-separated. Returns 404 for an unknown code.
+          schema:
+            type: string
+          example: "GOOD"
         - name: updated_at_min
           in: query
           required: false
@@ -1367,7 +2026,7 @@ paths:
         `custom_attributes` are keyed against inventory attribute definitions, not product ones.
         Max 5 per merchant; not paginated.
 
-        **Required scope:** `inventory:read`
+        **Required scope:** `inventories:read`
       responses:
         "200":
           description: List of inventory attribute definitions.
@@ -1382,6 +2041,320 @@ paths:
                         type: array
                         items:
                           $ref: "#/components/schemas/AttributeDefinition"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Contact Addresses
+  # ---------------------------------------------------------------------------
+  /contact_addresses:
+    get:
+      operationId: listContactAddresses
+      tags: [Contact Addresses]
+      summary: List contact addresses
+      description: |
+        Returns a paginated list of the authenticated merchant's contact address book.
+        The returned `code` is what you may pass as `contact_address_code` when
+        creating an order.
+
+        Explicitly empty filters (including whitespace, delimiter-only values and
+        bare query keys) return 422. Omit a filter to leave it unrestricted.
+        Invalid timestamps, nonexistent calendar dates and out-of-range time or
+        timezone components return 422. A malformed `since_id` also returns 422;
+        it never produces an empty final page.
+
+        **Required scope:** `contact_addresses:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch lookup by ID; comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: code
+          in: query
+          required: false
+          description: Exact match on the address code. Matching is case-insensitive.
+          schema:
+            type: string
+          example: "HQ"
+        - name: search
+          in: query
+          required: false
+          description: |
+            Partial match across code, receiver name, receiver phone and address.
+            All four columns are matched case-insensitively. `%` and `_` are literal characters.
+            Must contain at least 3 consecutive letters or digits (including Chinese characters);
+            otherwise returns 422 `invalid_parameter`, with `parameter: search` and
+            `minimum_consecutive_characters: 3`. Total length alone is insufficient:
+            `A-B-C` and two-character Chinese names are rejected; `ABC` and `王小明` are accepted.
+            Use the `code` filter for an exact lookup of a short address code such as `HQ`.
+          schema:
+            type: string
+            minLength: 3
+        - name: created_at_min
+          in: query
+          required: false
+          description: Created at, start of range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: Created at, end of range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: Updated at, start of range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Updated at, end of range (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Paginated list of contact addresses.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ContactAddress"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: |
+            Invalid query parameter. Error code: `invalid_parameter`.
+            Empty filters, invalid timestamps and malformed cursors are rejected.
+            `interpolations.parameter` identifies the offending parameter;
+            `interpolations.value` contains the supplied value. For timestamp and
+            cursor format errors, `interpolations.expected` is `ISO 8601` or `UUID`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_parameter"
+                interpolations:
+                  parameter: "updated_at_min"
+                  value: "2026-02-31T00:00:00Z"
+                  expected: "ISO 8601"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createContactAddress
+      tags: [Contact Addresses]
+      summary: Create a contact address
+      description: |
+        Creates a saved receiver address in the merchant's address book. Once created,
+        its `code` can be used as `contact_address_code` on `POST /orders`.
+
+        **Required scope:** `contact_addresses:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContactAddressInput"
+      responses:
+        "200":
+          description: The created contact address.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/ContactAddress"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: |
+            Validation failed. Error code: `create_failed`, with field errors under `errors`:
+
+            - `errors.code`: the code already exists for this merchant (`taken`).
+            - `errors.default_sales_channel_id`: the sales channel does not belong to
+              this merchant, or the value is not a valid UUID (both `invalid`). A
+              malformed value is never silently stored as empty.
+            - `errors.country_code`: not in the supported ISO 3166-1 alpha-2 list
+              (`inclusion`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "create_failed"
+                errors:
+                  code:
+                    - message: "taken"
+                      interpolations:
+                        value: "HQ"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /contact_addresses/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getContactAddress
+      tags: [Contact Addresses]
+      summary: Get a contact address
+      description: |
+        Returns a single contact address by ID. Returns 404 `record_not_found` when it
+        does not exist or does not belong to this merchant.
+
+        **Required scope:** `contact_addresses:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Contact address details.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/ContactAddress"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateContactAddress
+      tags: [Contact Addresses]
+      summary: Update a contact address
+      description: |
+        Updates an existing contact address; only the supplied fields change.
+        An omitted key or `null` means "leave unchanged"; an empty string `""`
+        clears the field.
+
+        `code` is decided at creation time and is not accepted here; a body that
+        carries `code` returns 422 with `errors.code` (it is never silently ignored).
+        To use a different code, create another address instead.
+
+        **Required scope:** `contact_addresses:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContactAddressInput"
+      responses:
+        "200":
+          description: The updated contact address.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/ContactAddress"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            Validation failed. Error code: `update_failed`, with field errors under `errors`:
+
+            - `errors.code`: `code` is create-only; this endpoint accepts neither a
+              change nor a clear (`immutable`).
+            - `errors.default_sales_channel_id`: the sales channel does not belong to
+              this merchant, or the value is not a valid UUID (both `invalid`). A
+              malformed value never clears the existing default sales channel.
+            - `errors.country_code`: not in the supported ISO 3166-1 alpha-2 list
+              (`inclusion`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "update_failed"
+                errors:
+                  default_sales_channel_id:
+                    - message: "invalid"
+                      interpolations: {}
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Shipping Types
+  # ---------------------------------------------------------------------------
+  /shipping_types:
+    get:
+      operationId: listShippingTypes
+      tags: [Shipping Types]
+      summary: List shipping types
+      description: |
+        Returns the shipping types installed and enabled for the merchant. The `code`
+        is what the `shipping_type` field expects when creating an order (matching is
+        **case-insensitive**, but pass the exact value returned here; system shipping
+        type codes are always lowercase).
+        Sorted by `code` ascending, not paginated.
+
+        This list is the complete set of codes provisioned for you — a code that does
+        not appear here has not been enabled for your account.
+
+        **Required scope:** `orders:read`
+      responses:
+        "200":
+          description: Shipping type list.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/ShippingType"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -1740,8 +2713,11 @@ paths:
       summary: Cancel inbound
       description: |
         Cancels an inbound. Only inbounds in `pending` / `receiving` status that are
-        not system-generated (production, stock transfer, inventory import) can be
-        canceled. An audit history entry is created automatically.
+        not system-generated (production, stock transfer, inventory import) **and have
+        no received items yet** can be canceled. Once the warehouse has started
+        receiving (any item marked received), canceling does not roll back received
+        quantities — close the receiving batch instead, then handle received stock
+        with an inventory adjustment. An audit history entry is created automatically.
 
         **Required scope:** `inbounds:write`
       responses:
@@ -1759,8 +2735,17 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           description: |
-            The inbound cannot be canceled in its current status.
-            Error code: `invalid_inbound_status`.
+            The inbound cannot be canceled. The error code identifies the reason:
+
+            - `invalid_inbound_status` — the status does not allow canceling
+              (not `pending` / `receiving`, including resends against an already
+              canceled inbound), the inbound is system-generated, or it is linked
+              to a return receipt. Status reasons take precedence over the
+              received-items reason.
+            - `inbound_cancel_items_received` — the status allows canceling but
+              items have already been received. Close the receiving batch first,
+              then handle received stock with an inventory adjustment; retrying
+              the cancel will not succeed.
           content:
             application/json:
               schema:
@@ -1789,7 +2774,7 @@ paths:
         full scan while the caller believes it received a delta. Calendar-invalid dates
         such as `2026-02-31` are rejected too (they are not rolled forward to March 3).
 
-        **Required scope:** `shipments:read`
+        **Required scope:** `orders:read`
       parameters:
         - name: ids
           in: query
@@ -1897,7 +2882,7 @@ paths:
       description: |
         Returns a single shipment by ID.
 
-        **Required scope:** `shipments:read`
+        **Required scope:** `orders:read`
       parameters:
         - $ref: "#/components/parameters/Fields"
       responses:
@@ -2098,7 +3083,7 @@ paths:
         An integration can have at most one webhook (1:1), so the list
         contains at most one item.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:read`
       responses:
         "200":
           description: Webhook subscription list (at most one item).
@@ -2132,7 +3117,7 @@ paths:
         `events` only accepts the currently available list (see `WebhookInput`);
         otherwise returns `422 webhook_event_not_supported`.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:write`
       requestBody:
         required: true
         content:
@@ -2202,7 +3187,7 @@ paths:
         Returns a single webhook subscription by ID, including the masked
         `secret_key` and the 10 most recent delivery records.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:read`
       responses:
         "200":
           description: Webhook detail (with masked secret and recent deliveries).
@@ -2234,7 +3219,7 @@ paths:
         the currently available events are accepted; otherwise returns
         `422 webhook_event_not_supported`.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:write`
       requestBody:
         required: true
         content:
@@ -2284,7 +3269,7 @@ paths:
       description: |
         Deletes the webhook subscription. Delivery records are deleted along with it.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:write`
       responses:
         "200":
           description: Webhook deleted successfully.
@@ -2314,7 +3299,7 @@ paths:
         the new key's full value is returned only once in this response —
         update your receiver configuration right away.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:write`
       responses:
         "200":
           description: The new full `secret_key` (this one time only).
@@ -2353,7 +3338,7 @@ paths:
         and returns the delivery result, useful for verifying the receiver and
         signature implementation.
 
-        **Required scope:** `webhooks:manage`
+        **Required scope:** `webhooks:read`
       responses:
         "200":
           description: Test delivery result (returned synchronously).
@@ -2439,9 +3424,12 @@ components:
       required: false
       description: |
         Cursor for pagination. Pass the `since_id` value from the previous response
-        to fetch the next page of results. Lists are sorted by `id` descending
+        to fetch the next page of results. Most lists are sorted by `id` descending
         (newest first), so the next page returns records ordered after this cursor
-        (older, smaller `id`).
+        (older, smaller `id`). `/inventory_levels` is an aggregate list, so its cursor is
+        an ascending opaque string over `(product_id, warehouse_id, inventory_type_id)`.
+        A malformed or undecodable cursor always returns 422; it never silently yields an
+        empty final page or restarts from page one.
       schema:
         type: string
 
@@ -2495,7 +3483,7 @@ components:
         Request denied. Possible error codes:
         `insufficient_scope` (the token lacks the required scope for this operation),
         `ip_restricted` (the source IP is not in this integration's IP allowlist),
-        `api_version_mismatch` (the token's bound API version does not match this endpoint's version).
+        `api_version_mismatch` (the credential surface does not match this endpoint: formal/legacy or different legacy versions).
       content:
         application/json:
           schema:
@@ -2519,7 +3507,7 @@ components:
                 success: false
                 message: "api_version_mismatch"
                 interpolations:
-                  api_version: "v2"
+                  api_version: "legacy_v1"
 
     NotFound:
       description: |
@@ -2619,6 +3607,26 @@ components:
           description: The number of requests remaining in the current window.
           schema:
             type: integer
+        GW-API-Quota-Limit:
+          description: Merchant daily allowance; present for daily quota responses only.
+          schema:
+            type: integer
+        GW-API-Quota-Used:
+          description: Requests counted for the merchant today; daily quota responses only.
+          schema:
+            type: integer
+        GW-API-Quota-Remaining:
+          description: Merchant remaining daily allowance; zero on a daily quota rejection.
+          schema:
+            type: integer
+        GW-API-Quota-Reset:
+          description: Next reset time in Unix seconds; daily quota responses only.
+          schema:
+            type: integer
+        GW-API-Quota-Mode:
+          description: Daily quota mode; daily quota responses only.
+          schema:
+            type: string
       content:
         application/json:
           schema:
@@ -2670,6 +3678,11 @@ components:
           type: object
           additionalProperties: true
           description: Key-value pairs providing context for the error code.
+
+        details:
+          type: object
+          additionalProperties: true
+          description: Daily quota errors include period, scope and reset_at; other errors may omit this.
 
     # -- Resource schemas --
 
@@ -3019,7 +4032,751 @@ components:
               type: string
               description: base64 data URL (add/replace); empty string clears. Plain image links are not accepted.
 
+    OrderInvoiceDocument:
+      {
+        "type": "object",
+        "description": "Invoice snapshot stored on order_invoices and order_invoice_items. Document facts are nullable for incomplete drafts and historical number-only records. Edits are allowed only while draft.",
+        "properties": {
+          "buyer_kind": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "enum": [
+              "consumer",
+              "business"
+            ]
+          },
+          "buyer_name": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_tax_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_address": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_email": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_phone": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_name": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_tax_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_address": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "currency": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "pattern": "^[A-Z]{3}$"
+          },
+          "tax_type": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "enum": [
+              "taxable",
+              "exempt",
+              "zero_rated",
+              "mixed"
+            ]
+          },
+          "carrier_type": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "carrier_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "donation_code": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "note": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 2000
+          },
+          "sales_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "total_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "shipping_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "discount_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_rate": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_included": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderInvoiceItem"
+            }
+          }
+        }
+      }
+    OrderInvoiceDocumentInput:
+      {
+        "type": "object",
+        "description": "Provider-independent invoice header. Omitted or null fields keep their saved values; an empty string \"\" clears a header field (same PATCH convention as orders). items atomically replaces all lines (array order determines position). Exact decimal strings only. Drafts may be incomplete; once any document facts are supplied, issuance requires complete fields. Header-versus-line amount discrepancies are non-blocking read-only warnings; original amounts are preserved. Each header and line must still have valid numeric values and sales_amount + tax_amount = total_amount. Number-only external registrations remain supported.",
+        "properties": {
+          "buyer_kind": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "enum": [
+              "consumer",
+              "business",
+              ""
+            ]
+          },
+          "buyer_name": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_tax_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_address": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_email": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "buyer_phone": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_name": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_tax_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "seller_address": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "currency": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "pattern": "^([A-Z]{3})?$"
+          },
+          "tax_type": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255,
+            "enum": [
+              "taxable",
+              "exempt",
+              "zero_rated",
+              "mixed",
+              ""
+            ]
+          },
+          "carrier_type": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "carrier_id": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "donation_code": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 255
+          },
+          "note": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 2000
+          },
+          "sales_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "total_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "shipping_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "discount_amount": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_rate": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^((0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?)?$",
+            "description": "Exact decimal text; missing is not zero."
+          },
+          "tax_included": {
+            "oneOf": [
+              { "type": "boolean", "nullable": true },
+              { "type": "string", "enum": [""] }
+            ],
+            "description": "Empty string clears the saved value."
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/OrderInvoiceItemInput"
+            }
+          }
+        }
+      }
+    OrderInvoiceItemInput:
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "quantity",
+          "unit_price",
+          "discount_amount",
+          "sales_amount",
+          "tax_amount",
+          "total_amount",
+          "tax_rate",
+          "description",
+          "tax_type"
+        ],
+        "properties": {
+          "quantity": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "unit_price": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "discount_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "sales_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "tax_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "total_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "tax_rate": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "unit": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 64
+          },
+          "tax_type": {
+            "type": "string",
+            "enum": [
+              "taxable",
+              "exempt",
+              "zero_rated"
+            ]
+          }
+        }
+      }
+    OrderInvoiceItem:
+      {
+        "type": "object",
+        "properties": {
+          "quantity": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "unit_price": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "discount_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "sales_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "tax_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "total_amount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,2})?$"
+          },
+          "tax_rate": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,7})(\\.[0-9]{1,6})?$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "unit": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 64
+          },
+          "tax_type": {
+            "type": "string",
+            "enum": [
+              "taxable",
+              "exempt",
+              "zero_rated"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    OrderInvoiceCreditNoteLineInput:
+      type: object
+      required: [order_invoice_item_id, sales_amount, tax_amount, total_amount]
+      properties:
+        order_invoice_item_id: {type: string, format: uuid}
+        sales_amount:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$'
+          description: Decimal string; nonnegative, total must be positive and equal net plus tax. Response always has two decimal places.
+        tax_amount:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$'
+          description: Decimal string; nonnegative, total must be positive and equal net plus tax. Response always has two decimal places.
+        total_amount:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$'
+          description: Decimal string; nonnegative, total must be positive and equal net plus tax. Response always has two decimal places.
+    OrderInvoiceCreditNoteInput:
+      type: object
+      required: [credit_note_number, provider, external_id, currency, reason, issued_at, items]
+      properties:
+        credit_note_number: {type: string, minLength: 1, maxLength: 255}
+        provider: {type: string, minLength: 1, maxLength: 255}
+        external_id: {type: string, minLength: 1, maxLength: 255}
+        currency: {type: string, pattern: '^[A-Z]{3}$'}
+        reason: {type: string, minLength: 1, maxLength: 2000}
+        issued_at: {type: string, format: date-time, description: Actual provider confirmation time; must not precede original issuance.}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Unique original line IDs. Monetary credits do not imply returned quantities.
+          items: {$ref: '#/components/schemas/OrderInvoiceCreditNoteLineInput'}
+    OrderInvoiceCreditNote:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceCreditNoteInput'
+      type: object
+      required: [id, order_invoice_id, status, sales_amount, tax_amount, total_amount, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        order_invoice_id: {type: string, format: uuid}
+        status: {type: string, enum: [issued]}
+        sales_amount: {type: string, example: '100.00'}
+        tax_amount: {type: string, example: '5.00'}
+        total_amount: {type: string, example: '105.00'}
+        created_at: {type: string, format: date-time}
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, format: uuid}
+              order_invoice_item_id: {type: string, format: uuid}
+              position: {type: integer}
+              description: {type: string}
+              sales_amount: {type: string}
+              tax_amount: {type: string}
+              total_amount: {type: string}
+              tax_type: {type: string, enum: [taxable, exempt, zero_rated]}
+              tax_rate: {type: string}
+    OrderInvoice:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceDocument'
+      type: object
+      description: >-
+        Records externally managed invoice facts only; does not contact an invoicing provider. An order may have
+        zero or many invoices, including multiple issued invoices. Each invoice belongs to exactly one order.
+        Issued document details and void history cannot be edited or deleted. Reissuing creates a new draft with
+        replaces_invoice_id referencing a voided invoice of this same order. Invoice number and external ID are
+        not unique keys; use the returned invoice UUID. Invoice changes do not modify order or fulfillment status.
+        There is no invoice webhook or automatic provider synchronization.
+      required:
+        - id
+        - order_id
+        - status
+        - lock_version
+      properties:
+        warnings:
+          type: array
+          readOnly: true
+          description: >-
+            Derived on every read from saved header and item amounts. Empty when no discrepancy is detected;
+            incomplete or number-only documents may not be comparable. Does not block issuance or change
+            amounts, status, timestamps or lock_version. Expected amounts include shipping/discount adjustments;
+            mixed-tax comparisons use the nearest permitted allocation bound. Difference is actual minus expected.
+          items:
+            type: object
+            required: [code, field, actual_amount, expected_amount, difference]
+            properties:
+              code: {type: string, enum: [invoice_amount_mismatch]}
+              field: {type: string, enum: [sales_amount, tax_amount, total_amount]}
+              actual_amount: {type: string, example: '305.00'}
+              expected_amount: {type: string, example: '304.76'}
+              difference: {type: string, example: '0.24'}
+        credit_notes:
+          type: array
+          items: {$ref: "#/components/schemas/OrderInvoiceCreditNote"}
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        invoice_number:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Preserves leading zeros. Required when recording issuance.
+        provider:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Required when external_id is present.
+        external_id:
+          type: string
+          nullable: true
+          maxLength: 255
+        replaces_invoice_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: UUID of a voided invoice on this same order. Empty string clears it on draft updates.
+        status:
+          type: string
+          enum:
+            - draft
+            - issued
+            - voided
+        issued_at:
+          type: string
+          format: date-time
+          description: >-
+            ISO 8601 with seconds and explicit timezone, for example 2026-09-01T10:00:00+08:00. Omit to use the
+            current time. Null, date-only and invalid calendar dates are rejected.
+          nullable: true
+        voided_at:
+          type: string
+          format: date-time
+          description: >-
+            ISO 8601 with seconds and explicit timezone, for example 2026-09-01T10:00:00+08:00. Omit to use the
+            current time. Null, date-only and invalid calendar dates are rejected.
+          nullable: true
+        void_reason:
+          type: string
+          nullable: true
+        replaces_invoice_number:
+          type: string
+          nullable: true
+          maxLength: 255
+        lock_version:
+          type: integer
+          minimum: 0
+          description: Latest lock_version from the invoice response; required for edits, delete, issue and void.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        can_edit:
+          type: boolean
+          description: Lifecycle capability; write scope is additionally required.
+        can_delete:
+          type: boolean
+          description: Lifecycle capability; write scope is additionally required.
+        can_issue:
+          type: boolean
+          description: Lifecycle capability; write scope is additionally required.
+        can_void:
+          type: boolean
+          description: Lifecycle capability; write scope is additionally required.
+        can_reissue:
+          type: boolean
+          description: Lifecycle capability; write scope is additionally required.
+    OrderInvoiceDraftInput:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceDocumentInput'
+      type: object
+      description: >-
+        Creates draft status only. All fields are optional. String fields accept omission/null as no change and
+        empty string as clear. Status, issue and void facts must use the dedicated actions.
+      properties:
+        invoice_number:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Preserves leading zeros. Required when recording issuance.
+        provider:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Required when external_id is present.
+        external_id:
+          type: string
+          nullable: true
+          maxLength: 255
+        replaces_invoice_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: UUID of a voided invoice on this same order. Empty string clears it on draft updates.
+    OrderInvoiceUpdateInput:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceDocumentInput'
+      type: object
+      required:
+        - lock_version
+      description: Drafts only. Omitted/null fields remain unchanged; empty strings clear nullable fields.
+      properties:
+        invoice_number:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Preserves leading zeros. Required when recording issuance.
+        provider:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Required when external_id is present.
+        external_id:
+          type: string
+          nullable: true
+          maxLength: 255
+        replaces_invoice_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: UUID of a voided invoice on this same order. Empty string clears it on draft updates.
+        lock_version:
+          type: integer
+          minimum: 0
+          description: Latest lock_version from the invoice response; required for edits, delete, issue and void.
+    OrderInvoiceVersionInput:
+      type: object
+      required:
+        - lock_version
+      properties:
+        lock_version:
+          type: integer
+          minimum: 0
+          description: Latest lock_version from the invoice response; required for edits, delete, issue and void.
+    OrderInvoiceIssueInput:
+      type: object
+      required:
+        - lock_version
+      description: >-
+        Draft to issued. invoice_number can be omitted when the draft already has a nonblank number. Document
+        fields become immutable.
+      properties:
+        lock_version:
+          type: integer
+          minimum: 0
+          description: Latest lock_version from the invoice response; required for edits, delete, issue and void.
+        invoice_number:
+          type: string
+          maxLength: 255
+        issued_at:
+          type: string
+          format: date-time
+          description: >-
+            ISO 8601 with seconds and explicit timezone, for example 2026-09-01T10:00:00+08:00. Omit to use the
+            current time. Null, date-only and invalid calendar dates are rejected.
+    OrderInvoiceVoidInput:
+      type: object
+      required:
+        - lock_version
+        - reason
+      description: Issued to voided. voided_at must not precede issued_at. Voiding and its reason are immutable.
+      properties:
+        lock_version:
+          type: integer
+          minimum: 0
+          description: Latest lock_version from the invoice response; required for edits, delete, issue and void.
+        reason:
+          type: string
+          minLength: 1
+        voided_at:
+          type: string
+          format: date-time
+          description: >-
+            ISO 8601 with seconds and explicit timezone, for example 2026-09-01T10:00:00+08:00. Omit to use the
+            current time. Null, date-only and invalid calendar dates are rejected.
+
+    OrderInvoiceDetails:
+      type: object
+      description: Order-owned invoice instructions. All fields may be unknown on historical orders. No invoice is automatically created. PATCH omission or null preserves the saved value; an empty string clears it. Business buyers require both name and tax ID. Carrier and donation instructions are exclusive.
+      properties:
+        buyer_kind:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Buyer type; business requires buyer_name and buyer_tax_id. In requests an empty string clears it; responses never return an empty string.
+          enum: [consumer, business, ""]
+        buyer_name:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Buyer name or company title; never inferred from the recipient.
+        buyer_tax_id:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Buyer tax ID, as a string preserving leading zeros.
+        buyer_address:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Buyer invoice address.
+        buyer_email:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Invoice notification email.
+        buyer_phone:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Buyer phone, as a string.
+        carrier_type:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Electronic invoice carrier type; must be paired with carrier_id.
+        carrier_id:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Electronic invoice carrier ID; mutually exclusive with donation_code.
+        donation_code:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Donation code; mutually exclusive with a carrier.
+
     Order:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceDetails'
       type: object
       description: An outbound order.
       properties:
@@ -3118,8 +4875,9 @@ components:
           description: Recipient's email address.
         extra_name:
           type: string
+          maxLength: 255
           nullable: true
-          description: Additional name field.
+          description: External reference, up to 255 characters; comparisons are case-insensitive and original casing is preserved.
         delivery_with_pickup:
           type: boolean
           nullable: true
@@ -3186,6 +4944,8 @@ components:
             $ref: "#/components/schemas/OrderItem"
 
     OrderInput:
+      allOf:
+        - $ref: '#/components/schemas/OrderInvoiceDetails'
       type: object
       description: Fields accepted when creating or updating an order.
       properties:
@@ -3252,6 +5012,7 @@ components:
           nullable: true
         extra_name:
           type: string
+          maxLength: 255
           nullable: true
         delivery_with_pickup:
           type: boolean
@@ -3389,10 +5150,11 @@ components:
           type: string
           nullable: true
           description: Original unit price before discounts.
-        cost:
+        supply_price:
           type: string
           nullable: true
-          description: Unit cost.
+          description: Agreed supply unit price charged by the merchant to the platform, not inventory cost or net settlement. Uses the order currency and source transaction tax basis without tax conversion. Null when unspecified; zero for free supply. Range 0–99999999.99.
+          example: "120.00"
         identifier:
           type: string
           nullable: true
@@ -3464,10 +5226,16 @@ components:
           type: string
           nullable: true
           description: Original price before discount.
+        supply_price:
+          type: string
+          nullable: true
+          description: Agreed supply unit price charged by the merchant to the platform, not inventory cost or net settlement. Uses the order currency and source transaction tax basis without tax conversion. Null when unspecified; zero for free supply. Range 0–99999999.99.
+          example: "120.00"
         cost:
           type: string
           nullable: true
-          description: Unit cost.
+          readOnly: true
+          description: System-calculated unit cost (read-only).
         batch:
           type: string
           nullable: true
@@ -3537,12 +5305,210 @@ components:
           description: Display order.
           example: 1
 
+    ContactAddress:
+      type: object
+      description: A saved receiver address in the merchant's address book.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        code:
+          type: string
+          nullable: true
+          description: |
+            Address code. **This is the `contact_address_code` of `POST /orders`** —
+            pass it when creating an order to back-fill the receiver fields.
+            Unique within the merchant; matching is case-insensitive.
+          example: "HQ"
+        receiver_name:
+          type: string
+          nullable: true
+          description: Receiver name. Maps to the order's `receiver_name`.
+          example: "John Doe"
+        receiver_phone:
+          type: string
+          nullable: true
+          description: Receiver phone. **Maps to the order's `phone`** (not `receiver_phone`).
+          example: "0912345678"
+        country_code:
+          type: string
+          nullable: true
+          description: ISO 3166-1 alpha-2 country code.
+          example: "TW"
+        state:
+          type: string
+          nullable: true
+          description: State or province.
+          example: "Taiwan"
+        city:
+          type: string
+          nullable: true
+          description: City.
+          example: "Taipei City"
+        district:
+          type: string
+          nullable: true
+          description: District.
+          example: "Xinyi Dist."
+        postal_code:
+          type: string
+          nullable: true
+          description: Postal code.
+          example: "110"
+        address:
+          type: string
+          nullable: true
+          description: Street address.
+          example: "No. 7, Sec. 5, Xinyi Rd."
+        full_address:
+          type: string
+          description: |
+            Read-only address assembled from the fields above. Chinese addresses run
+            largest to smallest (postal code, country, state, city, district, address);
+            other addresses run smallest to largest, comma separated.
+          example: "No. 7, Sec. 5, Xinyi Rd., Xinyi Dist., Taipei City, Taiwan, TW, 110"
+        default_sales_channel_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Default sales channel ID. Must belong to the same merchant.
+        default_sales_channel:
+          type: string
+          nullable: true
+          description: Default sales channel name (read-only).
+          example: "Web Store"
+        metadata:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Additional data (read-only; not writable).
+        created_at:
+          type: string
+          format: date-time
+          description: Creation timestamp.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp.
+
+    ContactAddressInput:
+      type: object
+      description: |
+        Fields accepted when creating or updating a contact address.
+        `full_address`, `default_sales_channel` and `metadata` are read-only output
+        and are not writable.
+      properties:
+        code:
+          type: string
+          nullable: true
+          description: |
+            Address code — the value to pass as `contact_address_code` when creating
+            an order. Unique within the merchant; a duplicate returns 422
+            `create_failed` with `errors.code` (`taken`).
+
+            **Create-only**: PATCH does not accept this field. Existing integrations
+            locate an address by its `code`, so renaming or clearing it would make
+            them fail immediately; a PATCH body carrying `code` returns 422
+            `update_failed` with `errors.code` (`immutable`).
+          example: "HQ"
+        receiver_name:
+          type: string
+          nullable: true
+          description: Receiver name.
+          example: "John Doe"
+        receiver_phone:
+          type: string
+          nullable: true
+          description: Receiver phone (fills the order's `phone` when creating an order).
+          example: "0912345678"
+        country_code:
+          type: string
+          nullable: true
+          description: |
+            ISO 3166-1 alpha-2 country code. Values outside the supported list return
+            422 with `errors.country_code`.
+          example: "TW"
+        state:
+          type: string
+          nullable: true
+          description: State or province.
+        city:
+          type: string
+          nullable: true
+          description: City.
+        district:
+          type: string
+          nullable: true
+          description: District.
+        postal_code:
+          type: string
+          nullable: true
+          description: Postal code.
+        address:
+          type: string
+          nullable: true
+          description: Street address.
+        default_sales_channel_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            Default sales channel ID. Must belong to the same merchant, otherwise
+            returns 422 with `errors.default_sales_channel_id` (`invalid`).
+
+            Non-string values other than `null` (including `false`), whitespace-only strings and
+            malformed UUID strings return 422 with `errors.default_sales_channel_id`;
+            they are never silently stored as empty or allowed to clear an existing
+            default sales channel on PATCH.
+
+            Exception: PATCH accepts the empty string `""` to clear this field; that
+            value is deliberately not bound by the `format: uuid` above.
+
+    ShippingType:
+      type: object
+      description: |
+        A shipping type installed for the merchant. `code` is the value the
+        `shipping_type` field expects when creating an order.
+      properties:
+        code:
+          type: string
+          description: Shipping type code; pass this as `shipping_type`. Matching is case-insensitive, but pass the exact value returned here.
+          example: "tcat"
+        name:
+          type: string
+          description: Display name configured by the warehouse.
+          example: "T-Cat"
+        source:
+          type: string
+          enum: [system, platform, custom, none]
+          description: |
+            Origin. `system` = directly integrated carrier; `platform` = marketplace-managed
+            logistics; `custom` = warehouse-defined (codes are always prefixed `custom_`);
+            `none` = no tracking number.
+          example: "system"
+        supports_cod:
+          type: boolean
+          description: Whether cash on delivery is supported.
+          example: true
+        provider:
+          type: string
+          nullable: true
+          description: Integration provider code.
+          example: "tcat"
+        carrier:
+          type: string
+          nullable: true
+          description: Actual carrier code; one carrier may have multiple providers.
+          example: "tcat"
+
     Inventory:
       type: object
       description: |
         One batch of stock. Its identity is the combination of product, warehouse,
-        inventory type, batch number, expiration date, manufacturing date, custom
-        attributes, and originating inbound — so a single (product, warehouse) pair may
+        inventory type, batch number, expiration date, manufacturing date, and custom
+        attributes — so a single (product, warehouse) pair may
         have several records. For the aggregated sellable level see `InventoryLevel`
         (`GET /inventory_levels`).
       properties:
@@ -3601,11 +5567,6 @@ components:
             Inventory custom attributes; the key schema comes from
             `GET /inventory_attribute_definitions`. Order `items[].custom_attributes`
             are keyed against this same set of definitions.
-        inbound_id:
-          type: string
-          format: uuid
-          nullable: true
-          description: The inbound this batch originated from; null when it was not created by receiving.
         available_quantity:
           type: integer
           description: |
@@ -3686,8 +5647,9 @@ components:
           example: "2026-06-17"
         extra_name:
           type: string
+          maxLength: 255
           nullable: true
-          description: Additional name field.
+          description: External reference, up to 255 characters; comparisons are case-insensitive and original casing is preserved.
         note:
           type: string
           nullable: true
@@ -3766,8 +5728,9 @@ components:
           description: Expected arrival date (`YYYY-MM-DD`). Required on creation.
         extra_name:
           type: string
+          maxLength: 255
           nullable: true
-          description: Additional name field.
+          description: External reference, up to 255 characters; comparisons are case-insensitive and original casing is preserved.
         note:
           type: string
           nullable: true
@@ -3853,6 +5816,10 @@ components:
             required must be filled before receiving can complete. Once received,
             these values become the inventory's `custom_attributes`, which outbound
             orders then match against using the same keys.
+
+            This field must be an object (key-value). Sending a scalar value
+            (string, number, array, etc.) is rejected (422
+            `custom_attributes_must_be_a_hash`).
           example:
             origin: "TW"
 
@@ -4488,6 +6455,11 @@ components:
       description: Fields accepted when creating or updating a webhook subscription.
       required: [name, url, events]
       properties:
+        api_version:
+          type: string
+          enum: ["v1", "2026-09", "2026-10"]
+          default: "v1"
+          description: Event format version, independent of the request URL and token. Defaults to v1 when omitted on creation; omission or null on update preserves the value. Unsupported versions return 422.
         name:
           type: string
           description: Display name for identification.
@@ -4528,6 +6500,10 @@ components:
       type: object
       description: A webhook subscription.
       properties:
+        api_version:
+          type: string
+          enum: ["v1", "2026-09", "2026-10"]
+          description: Version used for new events in this subscription; saved events retain their version on redelivery.
         id:
           type: string
           format: uuid
@@ -4562,6 +6538,11 @@ components:
             secret_key:
               type: string
               description: Masked display (first 8 + last 4 characters).
+            app_managed:
+              type: boolean
+              description: >-
+                True when the subscription was provisioned by an installed App's manifest. Deliveries are signed with
+                the App's webhook signing secret (not `secret_key`), and the secret cannot be regenerated here.
             recent_deliveries:
               type: array
               items:
@@ -4598,12 +6579,14 @@ components:
         compared against the part after `sha256=` in `X-GW-Signature`; also check
         that the timestamp is within 5 minutes of the current time.
         Headers: X-GW-Event (event name), X-GW-Event-Id (idempotency / dedup key,
-        stable across retries), X-GW-Delivery-Id, X-GW-Timestamp, X-GW-Signature.
+        stable across retries), X-GW-Delivery-Id, X-GW-Timestamp, X-GW-Signature,
+        X-GW-API-Version (matches api_version in the body).
         Delivery is at-least-once and unordered; receivers must deduplicate
         idempotently by X-GW-Event-Id and respond 2xx within 10 seconds
         (timeouts count as failures and are retried with 1m/5m/30m/2h/8h backoff,
         6 attempts in total; actual delay includes up to 5 minutes of scheduler
         interval).
+        This section describes event data for api_version=v1. The subscription selects this independently of the management API URL.
       properties:
         event:
           type: string
@@ -4647,7 +6630,7 @@ components:
     InventoryLevel:
       type: object
       description: |
-        The current aggregated inventory level for a (product, warehouse) pair.
+        The current aggregated inventory level for a (product, warehouse, inventory_type) triple.
         The same shape serves as both the `inventory.updated` webhook payload and each row
         of `GET /inventory_levels` — the numbers come from the same code, so the two can be
         reconciled directly against each other.
@@ -4655,6 +6638,18 @@ components:
         Quantity vocabulary matches `Inventory` exactly: `on_hand_quantity` is physical
         on-hand including staging, `pickable_quantity` excludes staging, and
         `available_quantity` is the sellable quantity.
+
+        Sellable fields count only `status=in_stock`; `blocked` stock is manually locked and
+        never allocated, so counting it as sellable would overstate availability. Physical
+        `on_hand_quantity` counts both `in_stock` and `blocked`, excluding only depleted
+        `out_of_stock` rows. Different `inventory_type` values are never mixed.
+
+        The rule is externally mirrorable: sellable fields equal
+        `GET /inventories?status=in_stock`, while `on_hand_quantity` equals
+        `GET /inventories?status=in_stock,blocked`, grouped by the same triple. A blocked-only
+        group therefore retains physical on-hand while its sellable fields are zero; a fully
+        depleted group remains listed with all quantities zero. Reconciliation assumes every
+        page has been summed and a quiescent point since both endpoints compute live.
 
         The webhook is delivered debounced and is idempotent under at-least-once delivery —
         receivers should overwrite with the latest values, never accumulate.
@@ -4676,17 +6671,24 @@ components:
         warehouse:
           type: string
           description: Warehouse name.
+        inventory_type:
+          type: string
+          description: |
+            Inventory type code. Levels are aggregated per type, using the same vocabulary as
+            order `items[].inventory_type`.
+          example: "GOOD"
         available_quantity:
           type: integer
           description: |
-            Sellable quantity (`pickable_quantity` − allocated − held); excludes staging stock.
-            May be negative, exactly as in `Inventory.available_quantity`.
+            Sellable quantity (`pickable_quantity` − allocated − held); excludes staging stock
+            and counts only `status=in_stock` batches. May be negative, exactly as in
+            `Inventory.available_quantity`.
         pickable_quantity:
           type: integer
           description: Pickable on-hand quantity; excludes staging stock.
         on_hand_quantity:
           type: integer
-          description: Total physical on-hand quantity across all shelf locations, including staging.
+          description: Total physical on-hand across all shelf locations, including staging and blocked stock; excludes depleted `out_of_stock` rows.
         allocated_quantity:
           type: integer
           description: Allocated (awaiting shipment) quantity.

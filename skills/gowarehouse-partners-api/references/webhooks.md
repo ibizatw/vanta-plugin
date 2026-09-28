@@ -13,6 +13,17 @@ Confirm the current list in OpenAPI before generating code. The current v1 event
 - `return_receipt.verified`
 - `return_order.received`
 
+A delivery hands the event's data to your receiver, so subscribing requires the read scope of each event's resource in addition to `webhooks:write`:
+
+| Events | Required read scope |
+|---|---|
+| `order.*`, `shipment.*` | `orders:read` |
+| `inbound.completed` | `inbounds:read` |
+| `inventory.updated` | `inventories:read` |
+| `return_receipt.verified`, `return_order.received` | `return_orders:read` |
+
+Creating or updating `events` without it returns 403 `insufficient_scope`, with the missing scopes in `interpolations.scopes`. If a merchant later removes a read scope, the subscription stays in place but the matching events stop being delivered and are not replayed; reconcile with polling (below) after the scope is restored.
+
 An integration can own at most one webhook subscription. Updating `events` replaces the complete subscribed list. The secret is fully returned only when created or regenerated; later reads return a masked value.
 
 ## Verify every delivery
