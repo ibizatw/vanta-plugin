@@ -34,8 +34,7 @@
     "入庫",
     "退貨",
     "app",
-    "app-builder",
-    "cloud-tasks"
+    "app-builder"
   ],
   "skills": "./skills/",
   "interface": {

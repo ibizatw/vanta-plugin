@@ -6,7 +6,7 @@ The plugin includes three skills:
 
 - `$vanta` handles live warehouse work.
 - `$gowarehouse-partners-api` supports ERP, ecommerce, OMS, and webhook integrations against Partners API v1.
-- `$vanta-app-builder` guides independent Vanta App development, including authorization, background jobs, self-throttling, upgrades, local preview, and deployment.
+- `$vanta-app-builder` guides Vanta App development through public integration contracts, recommended workflows, and common pitfalls, using the developer's chosen stack and hosting.
 
 ## Contents
 
@@ -14,10 +14,10 @@ The plugin includes three skills:
 - `.mcp.json` — production Streamable HTTP MCP endpoint
 - `skills/vanta/` — live warehouse intent routing and safe-operation guidance
 - `skills/gowarehouse-partners-api/` — Partners API contracts, document lifecycles, integration patterns, and current OpenAPI lookup
-- `skills/vanta-app-builder/` — Vanta App architecture, platform contracts, installation-level task serialization, Partners API throttling and retries, and upgrade continuity
+- `skills/vanta-app-builder/` — public App integration guidance, authorization, background concurrency, Partners API throttling and retries, and upgrade continuity
 - `assets/` — GoWarehouse brand assets used by the plugin UI
 
-The MCP server implementation lives in the separate `vanta-mcp` repository. This repository contains no OAuth client secret, access token, customer credential, or warehouse data.
+The hosted MCP service is maintained and deployed separately from this plugin. Public plugin content must not include OAuth client secrets, access tokens, customer credentials, or real warehouse data.
 
 ## Install the Partners API skill
 
@@ -37,9 +37,9 @@ Install the App development skill independently:
 npx skills add ibizatw/vanta-plugin --skill vanta-app-builder
 ```
 
-Start a new agent session, then invoke `$vanta-app-builder` with the App's requirements or an existing repository. Its reference stack uses Go, PostgreSQL, Cloud Run, and Cloud Tasks; existing project architecture and explicit user instructions take precedence. Reading the guidance requires no GoWarehouse credentials; live platform operations still require authorization.
+Start a new agent session, then invoke `$vanta-app-builder` with the App's requirements or an existing repository. Developers choose their language, framework, storage, repository layout, and hosting. The skill explains public platform contracts, recommended integration workflows, and common pitfalls without prescribing a stack. Reading the guidance requires no GoWarehouse credentials; live platform operations still require authorization.
 
-The canonical source is [`skills/vanta-app-builder/`](./skills/vanta-app-builder/SKILL.md), moved from `ibizatw/ibiza-skills`. Maintain it here and sync installed copies after updates. The move includes the local guidance for shared installation task leases, persistent API rate and cooldown budgets, safe retries, upgrade data continuity, and local ports 25123–25126.
+The canonical source is [`skills/vanta-app-builder/`](./skills/vanta-app-builder/SKILL.md). Its bundled references cover distribution and trusted origins, safe retries, shared API budgets, and upgrade data continuity. Keep public guidance based on developer-facing contracts and generic examples; omit private source references, internal deployment details, and real customer data.
 
 ## Production connection
 
@@ -60,7 +60,7 @@ python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/v
 python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 ```
 
-The Partners API skill queries the current public OpenAPI document at `https://app.gowarehouse.ai/openapi/en/partners_v1.yml` and falls back to its bundled snapshot when offline. Refresh that snapshot from the canonical `gowarehouse-vanta` source whenever the public contract changes.
+The Partners API skill queries the current public OpenAPI document at `https://app.gowarehouse.ai/openapi/en/partners_v1.yml` and falls back to its bundled snapshot when offline. Refresh that snapshot from the public OpenAPI document whenever the public contract changes.
 
 Test the MCP connection in ChatGPT Developer mode before submitting a release. A successful OAuth login is required before testing live warehouse prompts.
 
