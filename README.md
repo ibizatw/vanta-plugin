@@ -1,8 +1,12 @@
 # Vanta for GoWarehouse
 
-Vanta is the official GoWarehouse plugin for ChatGPT, Codex, and compatible skill-based agents. It connects operational users to live warehouse data through the hosted GoWarehouse MCP server and helps developers build reliable GoWarehouse Partners API integrations.
+Vanta is the official GoWarehouse plugin for ChatGPT, Codex, and compatible skill-based agents. It connects operational users to live warehouse data through the hosted GoWarehouse MCP server and helps developers build reliable GoWarehouse Partners API integrations and Vanta Apps.
 
-The plugin separates two use cases: `$vanta` handles live warehouse work, while `$gowarehouse-partners-api` explains and supports ERP, ecommerce, OMS, and webhook integrations against Partners API v1.
+The plugin includes three skills:
+
+- `$vanta` handles live warehouse work.
+- `$gowarehouse-partners-api` supports ERP, ecommerce, OMS, and webhook integrations against Partners API v1.
+- `$vanta-app-builder` guides independent Vanta App development, including authorization, background jobs, self-throttling, upgrades, local preview, and deployment.
 
 ## Contents
 
@@ -10,6 +14,7 @@ The plugin separates two use cases: `$vanta` handles live warehouse work, while 
 - `.mcp.json` — production Streamable HTTP MCP endpoint
 - `skills/vanta/` — live warehouse intent routing and safe-operation guidance
 - `skills/gowarehouse-partners-api/` — Partners API contracts, document lifecycles, integration patterns, and current OpenAPI lookup
+- `skills/vanta-app-builder/` — Vanta App architecture, platform contracts, installation-level task serialization, Partners API throttling and retries, and upgrade continuity
 - `assets/` — GoWarehouse brand assets used by the plugin UI
 
 The MCP server implementation lives in the separate `vanta-mcp` repository. This repository contains no OAuth client secret, access token, customer credential, or warehouse data.
@@ -23,6 +28,18 @@ npx skills add ibizatw/vanta-plugin --skill gowarehouse-partners-api
 ```
 
 Start a new agent session after installation, then invoke `$gowarehouse-partners-api` explicitly or ask about a GoWarehouse Partners API integration. The skill does not require a GoWarehouse token to explain, design, generate, or review integration code.
+
+## Install the Vanta App builder skill
+
+Install the App development skill independently:
+
+```bash
+npx skills add ibizatw/vanta-plugin --skill vanta-app-builder
+```
+
+Start a new agent session, then invoke `$vanta-app-builder` with the App's requirements or an existing repository. Its reference stack uses Go, PostgreSQL, Cloud Run, and Cloud Tasks; existing project architecture and explicit user instructions take precedence. Reading the guidance requires no GoWarehouse credentials; live platform operations still require authorization.
+
+The canonical source is [`skills/vanta-app-builder/`](./skills/vanta-app-builder/SKILL.md), moved from `ibizatw/ibiza-skills`. Maintain it here and sync installed copies after updates. The move includes the local guidance for shared installation task leases, persistent API rate and cooldown budgets, safe retries, upgrade data continuity, and local ports 25123–25126.
 
 ## Production connection
 
@@ -39,6 +56,7 @@ From a Codex development environment containing the built-in plugin and skill va
 ```bash
 python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/vanta
 python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/gowarehouse-partners-api
+python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/vanta-app-builder
 python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 ```
 

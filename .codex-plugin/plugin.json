@@ -1,7 +1,7 @@
 {
   "name": "vanta-plugin",
-  "version": "0.2.0",
-  "description": "Use live GoWarehouse operations and build reliable Partners API integrations with Vanta.",
+  "version": "0.3.0",
+  "description": "Use live GoWarehouse operations, integrate Partners API, and build Vanta Apps.",
   "author": {
     "name": "Vanta",
     "url": "https://gowarehouse.ai"
@@ -32,13 +32,16 @@
     "訂單",
     "出貨",
     "入庫",
-    "退貨"
+    "退貨",
+    "app",
+    "app-builder",
+    "cloud-tasks"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Vanta for GoWarehouse",
-    "shortDescription": "Run warehouse work and build Partners API integrations.",
-    "longDescription": "Connect ChatGPT and Codex to live GoWarehouse data through OAuth, and help developers integrate ERP, ecommerce, OMS, and webhook systems with GoWarehouse Partners API v1. Search products and inventory, check orders and shipments, manage inbound and return workflows, consult operating rules, and understand document lifecycles.",
+    "shortDescription": "Run warehouse work and build integrations and Vanta Apps.",
+    "longDescription": "Connect ChatGPT and Codex to live GoWarehouse data through OAuth, and help developers integrate ERP, ecommerce, OMS, and webhook systems with GoWarehouse Partners API v1. Search products and inventory, check orders and shipments, manage inbound and return workflows, consult operating rules, and understand document lifecycles. Build independent Vanta Apps with platform authorization, safe background jobs, self-throttling, and upgrade data continuity.",
     "developerName": "Vanta",
     "category": "Productivity",
     "capabilities": [
@@ -55,7 +58,8 @@
       "查詢目前庫存不足的商品。",
       "列出最近待處理的訂單與出貨狀態。",
       "查看本週入庫與退貨進度。",
-      "使用 Partners API 設計 ERP 訂單與 webhook 串接。"
+      "使用 Partners API 設計 ERP 訂單與 webhook 串接。",
+      "使用 $vanta-app-builder 建立具有安全背景工作與升級支援的 Vanta App。"
     ]
   },
   "mcpServers": "./.mcp.json"

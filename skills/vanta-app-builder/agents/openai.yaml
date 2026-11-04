@@ -1,0 +1,4 @@
+interface:
+  display_name: "Vanta App Builder"
+  short_description: "Build and extend reliable GoWarehouse Vanta Apps"
+  default_prompt: "Use $vanta-app-builder to build or extend a GoWarehouse Vanta App with safe background jobs and upgrade support."
