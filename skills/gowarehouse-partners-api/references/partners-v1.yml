@@ -54,7 +54,7 @@ info:
 
     Each webhook selects its event format independently through its own `api_version`, including test events. The API URL used to manage it does not change that selection.
     When creating a subscription through the API, omitting `api_version` defaults to `v1`. On update, omission or `null` preserves the existing value.
-    Select `v1`, `2026-09`, or `2026-10` in the admin panel or through a webhook PATCH/PUT request without changing tokens, secrets, or recreating the subscription.
+    Select `v1`, `2026-09`, `2026-10`, or `2026-11` in the admin panel or through a webhook PATCH/PUT request without changing tokens, secrets, or recreating the subscription.
     Merchant-level webhooks without an Integration can also select a version independently. Legacy integration webhooks only support `v1`.
     Existing subscriptions retain their original event version and are not upgraded automatically.
 
@@ -107,7 +107,9 @@ info:
 
     To clear a field explicitly, send `""`. Sending `null` does **not** touch the
     field. The `items` array is exempt — providing it always replaces the entire
-    line-item collection.
+    line-item collection. The order `name` is also exempt — it cannot be cleared on
+    update; `""` or whitespace-only returns `422 order_update_failed`
+    (`errors.name[].message = "blank"`).
 
     ## Pagination
 
@@ -135,7 +137,7 @@ info:
 
     ## Rate Limiting
 
-    The API enforces a two-tier limit per integration token:
+    Static integration tokens have two limits:
     - **180 requests per minute** (~3 req/s sustained)
     - **10 requests per second** (burst protection)
 
@@ -144,10 +146,21 @@ info:
     - `X-RateLimit-Limit` header (the limit per window).
     - `X-RateLimit-Remaining` header (`0` when throttled).
 
+    ### Independent App allowance
+
+    App grants have independent **merchant + App** allowances using the same fixed-window mechanism and limits as regular Partners integrations: **10 requests/second, 180 requests/minute, and 10,000 requests/day**.
+    Second and minute windows reset at fixed boundaries; daily usage resets at midnight in the organization's timezone. Request timezone and merchant parameters cannot select another allowance.
+    Different merchants and Apps are isolated. Online/offline grants, tokens, API versions and reinstallations share their owner/App counters.
+    Admitted responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Period` (`minute`), `X-RateLimit-Reset` (Unix seconds), and `X-RateLimit-Scope: merchant_app`.
+    Exceeding any limit immediately returns `429 rate_limit_exceeded`, without queueing. Those headers describe the rejected `second`, `minute`, or `day` window; `Retry-After` is the number of seconds until that window resets (at least 1). Respect the wait and add jitter.
+    Rejected attempts still count in short windows already checked, but do not consume the App's daily allowance. Daily usage is approximate and concurrent requests can cause small overages.
+    If Redis is unavailable, protective throttling fails open and unverifiable quota headers are omitted. App-shaped tokens also have pre-authentication guards of 60/sec and 600/min per token; the prefix does not authenticate a caller.
+    The App's daily allowance is separate from the integration daily allowance below and does not use `GW-API-Quota-*` headers. Exhausting or adjusting integration daily usage does not change App allowances.
+
     ### Daily allowance
 
     Each merchant has a default allowance of **10,000 requests per day**, shared by all its
-    integration tokens, Partners endpoints and versions (including legacy). The allowance
+    static integration tokens, Partners endpoints and versions (including legacy). The allowance
     resets at midnight in the organization's timezone. Approved merchant-specific limits may differ.
     Requests count after authentication, IP and version checks, including subsequent scope or
     business errors. Invalid credentials, IP/version rejections and requests rejected by the
@@ -199,6 +212,7 @@ info:
     | 401         | `integration_inactive` | The integration exists but has been deactivated.    |
     | 403         | `insufficient_scope`   | The token lacks the required scope for this action. |
     | 403         | `ip_restricted`        | The source IP is not in this integration's IP allowlist. |
+    | 403         | `ip_whitelist_required` | The integration has no IP allowlist configured and its grace period has ended. |
     | 403         | `api_version_mismatch` | The credential surface does not match this endpoint (formal/legacy or different legacy versions). |
     | 404         | `record_not_found`     | The requested resource does not exist or is not accessible. |
     | 422         | `validation_failed`    | Input validation failed. See `errors` for details.  |
@@ -221,7 +235,8 @@ tags:
     description: |
       Manage outbound orders.
 
-      **Required scopes:** `orders:read` (GET), `orders:write` (POST/PATCH/cancel)
+      **Required scopes:** `orders:read` (GET), `orders:write` (POST/PATCH/cancel);
+      creating an order with `contact_address_code` also requires `contact_addresses:read`
   - name: Contact Addresses
     description: |
       Manage the merchant's contact address book (saved receiver addresses).
@@ -249,15 +264,60 @@ tags:
       **Required scope:** `orders:read`
   - name: ReturnOrders
     description: |
-      Read-only access to return orders.
+      Read, create, update, cancel and resume return orders.
 
-      **Required scope:** `return_orders:read`
+      **Required scopes:** `return_orders:read` (GET), `return_orders:write` (POST/PATCH/cancel/resume).
+      Write does not imply read: to create a return order and then look up the result,
+      hold both scopes.
   - name: Shipping Types
     description: |
       Read-only access to the merchant's installed shipping types — the `shipping_type`
       codes accepted when creating orders.
 
       **Required scope:** `orders:read`
+  - name: WorkOrders
+    description: |
+      Manage work orders (production orders that turn input materials into finished goods).
+
+      **A narrow merchant channel:** these endpoints share the same boundary as the merchant console — a merchant can
+      only **create, view, edit a draft and withdraw a draft**. Allocation (locking stock), picking, processing and
+      completion are all carried out by the warehouse side, and there is no merchant-side endpoint for them.
+      Creating a work order **does not** allocate or hold any stock; it always starts as a `draft`. The warehouse
+      then moves it forward, and the merchant follows the status changes with `GET`: `draft` → `allocated`
+      (the warehouse allocated stock) or `out_of_stock` (stock was short when the warehouse allocated) →
+      `processing` → `completed`; the warehouse side may also cancel it (`canceled`).
+
+      **Required scopes:** `work_orders:read` (GET), `work_orders:write` (POST/PATCH/DELETE)
+
+      **Plan restriction:** Work orders are available on the Advanced plan and above. Organizations on the
+      Standard plan receive `403 feature_not_available` (`interpolations.feature` is `work_orders`, `interpolations.current_plan` is the organization's current plan name, such as `standard`) on every
+      endpoint, even if the token holds the scopes above. This check runs before the scope check.
+
+      **Only a `draft` can be edited or withdrawn:** `PATCH` and `DELETE` accept only `draft`; once the warehouse has
+      confirmed the allocation or moved the work order further (`allocated`, `out_of_stock`, `processing`,
+      `completed`, `canceled`), the merchant can no longer change it. Withdrawing is
+      `DELETE /work_orders/{id}`: a draft has no allocation and holds no stock, so withdrawing it just deletes the draft
+      record and there is no stock to release.
+
+      **State errors are always 422:** when the work order's status does not allow editing or withdrawing,
+      this endpoint returns `422` (`work_order_not_editable` / `invalid_work_order_status`). This is
+      intentionally different from inbounds and orders, where `inbound_not_editable` / `order_not_editable`
+      are `403`: a status mismatch is a problem with the resource state, not with authorization.
+      Integrations should handle it by HTTP 422 plus the error code; it is not a bug.
+
+      **`allocated_quantity` and allocation:** `allocated_quantity` on an input item (`input_items`) is the
+      allocated quantity that is still reserved (not yet consumed by processing). It is produced when the
+      warehouse confirms the allocation and cannot be written by the merchant. It is `0` for `draft`,
+      `out_of_stock` and `canceled` (no stock is reserved); for `allocated` and `processing` it is the quantity the
+      warehouse allocated; for `completed` it is `0` again because the allocation has been consumed by processing.
+
+      **No processing fees:** responses contain no fee fields. Fee fields sent in a request
+      (such as `total_fee_amount` or `fees`) are not accepted or written; they are ignored without an error.
+  - name: Notifications
+    description: |
+      Leave items that need merchant action in the merchant bell.
+
+      **Required scopes:** `notifications:write`; linking an order also requires `orders:read`
   - name: Webhooks
     description: |
       Manage webhook event subscriptions (event push).
@@ -265,8 +325,8 @@ tags:
       **Required scopes:** `webhooks:read` (GET, test), `webhooks:write` (POST/PATCH/DELETE, regenerate_secret)
 
       Delivering an event hands its data to the subscriber, so the integration must also
-      hold the read scope for every subscribed event: `orders:read` for `order.*` and
-      `shipment.*`, `inbounds:read` for `inbound.completed`, `inventories:read` for
+      hold the read scope for every subscribed event: `orders:read` for `order.*`,
+      `shipment.*` and `fulfillment.updated`, `inbounds:read` for `inbound.completed`, `inventories:read` for
       `inventory.updated`, and `return_orders:read` for `return_receipt.verified` and
       `return_order.received`. Creating or changing `events` without it returns
       `403 insufficient_scope` with the missing scopes in `interpolations.scopes`. If a
@@ -274,6 +334,314 @@ tags:
       subscription stays in place.
 
 paths:
+  /orders/{id}/items:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    post:
+      operationId: appendOrderItems
+      tags: [Orders]
+      summary: Append order items
+      description: >-
+        Append regular product lines while preserving existing lines. Does not inspect or change App gates. Requires an editable pending/allocated/partial_allocated/out_of_stock order without active picking, orders:write, and current actor permission for online App grants. Maximum 50 lines and 64 KiB. Keep a fixed UUID operation_id for the operation; receipts are scoped to order and integration. An existing receipt with identical raw bytes returns the original outcome; changed bytes return 409. Receipts follow audit retention and do not provide permanent idempotency. For unknown outcomes, query the receipt; absence never proves the request was not executed and must not authorize replay. Does not recalculate order header amounts.
+      security:
+        - BearerAuth: []
+        - AppAccessGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, items]
+              properties:
+                operation_id:
+                  type: string
+                  format: uuid
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [sku, quantity]
+                    properties:
+                      product_id: {type: string, format: uuid}
+                      sku: {type: string, minLength: 1}
+                      quantity: {type: integer, minimum: 1, maximum: 2147483647}
+                      price: {type: string, default: '0', pattern: '^([0-9]{1,8})(\.[0-9]{1,2})?$'}
+                      inventory_type: {type: string, minLength: 1, maxLength: 100}
+                      note: {type: string}
+      responses:
+        '200':
+          description: Committed append receipt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {const: true}
+                  data:
+                    type: object
+                    required: [order_id, receipt]
+                    properties:
+                      order_id: {type: string, format: uuid}
+                      receipt:
+                        type: object
+                        required: [operation_id, request_sha256, added_items]
+                        properties:
+                          operation_id: {type: string, format: uuid}
+                          request_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                          added_items: {type: array, items: {type: object}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: operation_id conflict
+        '422':
+          description: |
+            Invalid items or order not editable; transaction rolled back.
+            Appending items rebuilds the order's unshipped fulfillments. `fulfillment_has_shipment`: one of them already has a shipment
+            (platform-generated labels included); `interpolations.fulfillment_ids` / `fulfillment_numbers` identify the fulfillments.
+            Have the warehouse delete the shipment, then append.
+            `fulfillment_has_delivery_override`: one of them (canceled ones included) uses a custom recipient address set in the back office;
+            rebuilt fulfillments always ship to the order's recipient address. Have the warehouse or merchant switch it back to the order
+            address, then append. Same `interpolations`.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /orders/{id}/item_operations/{operation_id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: operation_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getOrderItemOperation
+      tags: [Orders]
+      summary: Get an append-items receipt
+      description: >-
+        Requires orders:read. Reads only this integration’s atomic append receipt. A null receipt is missing evidence: the request may be absent, still in flight, or retained away. Never replay solely because a receipt is missing.
+      security:
+        - BearerAuth: []
+        - AppAccessGrant: []
+      responses:
+        '200':
+          description: Atomic append receipt, or null for missing evidence.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: {const: true}
+                  data:
+                    type: object
+                    required: [order_id, receipt]
+                    properties:
+                      order_id: {type: string, format: uuid}
+                      receipt:
+                        oneOf:
+                          - type: 'null'
+                          - type: object
+                            required: [operation_id, request_sha256, added_items]
+                            properties:
+                              operation_id: {type: string, format: uuid}
+                              request_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                              added_items: {type: array, items: {type: object}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Invalid operation identifier.
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /brands:
+    get:
+      operationId: listBrands
+      tags:
+        - Products
+      summary: List merchant brands
+      description: >-
+        Requires products:read. Only brands belonging to the authorized merchant are returned. Filters
+        intersect; missing/foreign IDs are omitted. Sort: id descending. Omit optional filters instead of
+        sending blanks.
+      parameters:
+        - name: name
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+          description: Case-insensitive partial name, at most 100 UTF-8 bytes; % and _ are literal.
+        - name: ids
+          in: query
+          schema:
+            type: string
+          description: Comma-separated UUIDs, at most 100.
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/SinceId'
+      responses:
+        '200':
+          description: Paginated merchant brands
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                      - has_more
+                      - since_id
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          required:
+                            - id
+                            - name
+                          properties:
+                            id:
+                              type: string
+                              format: uuid
+                            name:
+                              type: string
+        '401':
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Insufficient scope or live actor permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /notifications:
+    post:
+      operationId: createNotification
+      tags:
+        - Notifications
+      summary: Create a merchant bell notification
+      description: >-
+        Requires notifications:write. A body with an order_id key additionally requires orders:read, checked before
+        field validation, and the order must belong to the merchant. Sender name and tenant come from the credential.
+        No caller-controlled recipient, URL, source name, or event type. Plain text; an application/json object body
+        up to 8192 bytes. Each successful request creates one notification and returns 201. Retries may create
+        duplicates; no idempotency_key is required. Existing platform API request limits apply. Notices with an
+        order open it; notices without an order have no navigation target.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - title
+                - body
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: Nonblank plain text, maximum 200 UTF-8 bytes.
+                body:
+                  type: string
+                  minLength: 1
+                  maxLength: 2000
+                  description: Nonblank plain text, maximum 2000 UTF-8 bytes.
+                severity:
+                  type: string
+                  enum:
+                    - info
+                    - warning
+                    - error
+                  default: warning
+                order_id:
+                  type: string
+                  format: uuid
+            example:
+              title: Gift needs attention
+              body: An order needs manual review.
+              severity: warning
+      responses:
+        '201':
+          description: Durably saved notification identity
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        required:
+                          - id
+                          - created_at
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+                          created_at:
+                            type: string
+                            format: date-time
+        '401':
+          description: Invalid or revoked token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Insufficient scope or live actor permission. A body with an order_id key requires orders:read before field validation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Order not found within the merchant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: >-
+            Invalid input. Invalid or unknown fields return invalid_parameter with errors listing each field
+            ([{field}]). A non-JSON content type, a body over 8192 bytes, malformed JSON or a non-object body
+            returns invalid_parameter without errors.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                success: false
+                message: invalid_parameter
+                errors:
+                  - field: title
+        '429':
+          $ref: '#/components/responses/RateLimited'
   # ---------------------------------------------------------------------------
   # Products
   # ---------------------------------------------------------------------------
@@ -283,6 +651,15 @@ paths:
       tags: [Products]
       summary: List products
       description: |
+        Retired products are excluded by default. For a complete product feed, use
+        `include_retired=true` with `updated_at_min` / `updated_at_max` and pagination.
+        Retirement advances the product's `updated_at` and is exposed as `retired_at`;
+        it does not advance inventory `updated_at`. Keep the time window and all filters
+        fixed across pages, and advance the watermark only after reading every page.
+        SKUs can be reused, so identify products by `id`; multiple products may share
+        a SKU when retired products are included. This option does not enable retired
+        product detail/update access or selection for new documents.
+
         Returns a paginated list of products belonging to the authenticated merchant.
 
         A malformed date or time parameter returns 422; it is never silently dropped,
@@ -292,6 +669,13 @@ paths:
 
         **Required scope:** `products:read`
       parameters:
+        - name: include_retired
+          in: query
+          required: false
+          description: Excludes retired products by default. Set true for historical reconciliation or synchronization. Only true/false are accepted; blank or other values return 422.
+          schema:
+            type: boolean
+            default: false
         - name: ids
           in: query
           required: false
@@ -450,7 +834,8 @@ paths:
         "404":
           description: |
             The `product_category` or `brand` name could not be resolved (or does
-            not belong to the merchant). Error code: `record_not_found`;
+            not belong to the merchant, including a category not made available
+            to the merchant). Error code: `record_not_found`;
             `interpolations` identifies the failed parameter (`reference`), the
             matched column (`field`), and the submitted value (`value`).
           content:
@@ -621,13 +1006,32 @@ paths:
         removed, so existing orders, inbounds, inventory, serial numbers, bundles
         and audit history keep resolving to it.
 
-        A product that is still a component of a bundle which has not itself been
-        deleted cannot be retired: a bundle silently losing a component would change
-        the shipped quantity of every order placed with that bundle. Such a request
-        is rejected with `422 product_referenced_by_bundle` and names the bundles —
-        remove the product from them (or delete those bundles) and retry.
+        A product cannot be deleted in the cases below. The request is rejected with
+        `422`, `message` carries the error code and `interpolations` names what is
+        blocking it; resolve that and retry. When several apply, only the first one in
+        this order is returned:
 
-        After deletion the product no longer appears in `GET /products`,
+        - `product_referenced_by_bundle`: still a component of a bundle that has not
+          itself been deleted. A bundle silently losing a component would change the
+          shipped quantity of every order placed with that bundle — remove the product
+          from those bundles (or delete them).
+        - `product_has_open_purchase_orders`: still on a purchase order that is not
+          closed (draft, submitted, approved or partially received).
+        - `product_has_open_work_orders`: still the output of a work order that is not
+          finished (draft, out of stock, allocated or processing).
+        - `product_has_unconverted_return_receipts`: still on a return receipt that has
+          received quantities but has not been converted to an inbound.
+        - `product_has_open_stock_adjustments`: still on a pending stock adjustment
+          that increases this product's quantity.
+        - `product_has_open_stock_takings`: still on a stock taking that is not
+          finalized (not started or in progress).
+        - `product_has_open_inbounds`: still on an inbound that has not been fully
+          received (pending, receiving, received or putting away).
+        - `product_has_inventory`: physical stock remains in any warehouse, including
+          staging, blocked batches, and quantities allocated to orders or held.
+
+        After deletion the product is excluded from `GET /products` by default
+        (use `include_retired=true` for synchronization),
         `GET /products/{id}` and `PATCH /products/{id}` return `404`, and the
         product cannot be referenced by new orders or inbounds (its SKU is
         treated as unknown). The SKU and barcodes are released: a new product may
@@ -652,20 +1056,85 @@ paths:
           $ref: "#/components/responses/NotFound"
         "422":
           description: |
-            The product is still a component of one or more bundles that have not
-            been deleted (`product_referenced_by_bundle`). `interpolations` carries
-            how many bundles reference it (`count`) and the first few bundle names
-            (`bundles`, at most 5).
+            The product is still a component of a bundle that has not been deleted, is
+            still on an unfinished document, or still has physical stock. `message` is the
+            error code. `interpolations` always carries `count` (bundles, documents, or
+            warehouses holding stock) and up to 5 names: `bundles` (bundle names),
+            `purchase_orders`, `work_orders`, `return_receipts`, `stock_adjustments`,
+            `stock_takings` or `inbounds` (document
+            numbers, sorted by number), or `warehouses` ("Warehouse name (quantity)",
+            largest quantity first). `product_has_inventory` also carries the total
+            quantity in `total_quantity`.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-              example:
-                success: false
-                message: "product_referenced_by_bundle"
-                interpolations:
-                  count: 2
-                  bundles: "Mid-Autumn Gift Box, Starter Pack"
+              examples:
+                product_referenced_by_bundle:
+                  summary: Still a bundle component
+                  value:
+                    success: false
+                    message: product_referenced_by_bundle
+                    interpolations:
+                      count: 2
+                      bundles: "Mid-Autumn Gift Box, Starter Pack"
+                product_has_open_purchase_orders:
+                  summary: Still on an open purchase order
+                  value:
+                    success: false
+                    message: product_has_open_purchase_orders
+                    interpolations:
+                      count: 1
+                      purchase_orders: "PO-20261019-0001"
+                product_has_open_work_orders:
+                  summary: Still the output of an unfinished work order
+                  value:
+                    success: false
+                    message: product_has_open_work_orders
+                    interpolations:
+                      count: 1
+                      work_orders: "WO-20261019-01"
+                product_has_unconverted_return_receipts:
+                  summary: Still on a received return receipt not yet converted to an inbound
+                  value:
+                    success: false
+                    message: product_has_unconverted_return_receipts
+                    interpolations:
+                      count: 1
+                      return_receipts: "RR-000123"
+                product_has_open_stock_adjustments:
+                  summary: Still on a pending stock adjustment that adds quantity
+                  value:
+                    success: false
+                    message: product_has_open_stock_adjustments
+                    interpolations:
+                      count: 1
+                      stock_adjustments: "SA-20261020-01"
+                product_has_open_stock_takings:
+                  summary: Still on an open stock taking
+                  value:
+                    success: false
+                    message: product_has_open_stock_takings
+                    interpolations:
+                      count: 1
+                      stock_takings: "ST-20261020-01"
+                product_has_open_inbounds:
+                  summary: Still on an inbound not fully received
+                  value:
+                    success: false
+                    message: product_has_open_inbounds
+                    interpolations:
+                      count: 2
+                      inbounds: "IB-20261019-01, IB-20261019-02"
+                product_has_inventory:
+                  summary: Still has physical stock
+                  value:
+                    success: false
+                    message: product_has_inventory
+                    interpolations:
+                      count: 2
+                      warehouses: "Taipei Warehouse (10), Taoyuan Warehouse (3)"
+                      total_quantity: 13
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1323,7 +1792,7 @@ paths:
       summary: Create an order
       description: |
         Creates a new outbound order with line items.
-        At least one item is required.
+        An order number (`name`) and at least one item are required.
 
         **Required scope:** `orders:write`
       requestBody:
@@ -1334,8 +1803,14 @@ paths:
               allOf:
                 - $ref: "#/components/schemas/OrderInput"
                 - type: object
-                  required: [items]
+                  required: [name, items]
                   properties:
+                    name:
+                      type: string
+                      description: |
+                        Order number (**required on create**). Omitted, `null`, an empty string, or a
+                        whitespace-only value returns 422 `order_create_failed` with
+                        `errors.name[].message` = `blank`, and no order is created.
                     contact_address_code:
                       type: string
                       nullable: true
@@ -1347,6 +1822,9 @@ paths:
                         `address`): only fields absent or blank in the request are filled;
                         values provided inline win field by field.
                         Note the address book's `receiver_phone` maps to the order's `phone`.
+                        Requires `contact_addresses:read` (the same scope as `GET /contact_addresses`);
+                        without it the request returns 403 `insufficient_scope` whether or not the
+                        code exists, and no order is created.
                         Returns 404 `contact_address_not_found` when the code
                         cannot be resolved.
                         Use `GET /contact_addresses` to discover available codes, or
@@ -1396,11 +1874,24 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          description: |
+            Request denied. Same error codes as the shared 403 (`insufficient_scope`, `ip_restricted`, `ip_whitelist_required`, `api_version_mismatch`).
+            Sending `contact_address_code` with a token that lacks `contact_addresses:read` returns `insufficient_scope`;
+            the response is the same whether or not the code exists, and no order is created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "insufficient_scope"
         "404":
           description: |
             A warehouse, shipping type, sales channel, or item inventory type could
-            not be resolved (or does not belong to the merchant). Error code:
+            not be resolved (or does not belong to the merchant). `warehouse` must be
+            a warehouse the merchant is linked to; a warehouse that exists in the
+            organization but is not linked to the merchant returns this same error and
+            no order is created. Error code:
             `record_not_found`; `interpolations` identifies the failed parameter
             (`reference`), the matched column (`field`), and the submitted value
             (`value`). Note that parameters match different columns: `warehouse` /
@@ -1422,7 +1913,11 @@ paths:
           description: |
             Input validation failed. Possible error codes:
             `empty_product` (`items` is empty, or all line items shrink away after SKU resolution),
-            `order_create_failed` (order field validation failed; includes `errors.<field>`).
+            `order_create_failed` (order field validation failed; includes `errors.<field>`;
+            a missing, `null`, empty, or whitespace-only `name` yields `errors.name[].message = "blank"`),
+            `create_failed` (a line item failed validation, such as a missing `inventory_type`;
+            `errors` is keyed `order_items[<n>].<field>`, where `<n>` is the zero-based index in the
+            request's `items` array (JSON `null` elements are removed during parsing and occupy no position), and the order is not created).
             If the merchant has strict mode enabled (`unknown_product_reject_order`),
             an unresolvable SKU returns `sku_not_found_strict` instead.
           content:
@@ -1430,6 +1925,15 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
               examples:
+                create_failed:
+                  summary: Line item failed validation
+                  value:
+                    success: false
+                    message: "create_failed"
+                    errors:
+                      "order_items[0].inventory_type":
+                        - message: "blank"
+                          interpolations: {}
                 empty_product:
                   summary: No valid line items
                   value:
@@ -1442,6 +1946,15 @@ paths:
                     message: "order_create_failed"
                     errors:
                       receiver_name:
+                        - message: "blank"
+                          interpolations: {}
+                order_name_missing:
+                  summary: Order number missing
+                  value:
+                    success: false
+                    message: "order_create_failed"
+                    errors:
+                      name:
                         - message: "blank"
                           interpolations: {}
                 sku_not_found_strict:
@@ -1501,6 +2014,14 @@ paths:
         accepted even when the order is no longer editable or shares a fulfillment,
         because these fields never affect fulfillment. Canceled orders still return `403`.
 
+        `name` (order number) cannot be cleared with an empty string: when it is sent
+        but empty or whitespace-only (including full-width spaces) the response is
+        `422 order_update_failed` (`errors.name[].message = "blank"`); changing it to a
+        number already used by another order of the same merchant returns
+        `422 order_update_failed` (`errors.name[].message = "taken"`). In both cases the
+        order is left unchanged; omitting it or sending `null` leaves it unchanged.
+        Other string fields such as `receiver_name` can still be cleared with `""`.
+
         **Required scope:** `orders:write`
       requestBody:
         required: true
@@ -1513,11 +2034,14 @@ paths:
                   properties:
                     items:
                       type: array
+                      nullable: true
                       items:
                         $ref: "#/components/schemas/OrderItemInput"
                       description: |
                         If provided, replaces the order's line items entirely.
-                        Omit this field to leave items unchanged.
+                        Omit this field or send `null` to leave items unchanged.
+                        An array with no object elements (e.g. an empty array, or only `null` or non-object values)
+                        returns `422 empty_product` and leaves the order unchanged.
       responses:
         "200":
           description: The updated order (returns the order ID).
@@ -1541,7 +2065,7 @@ paths:
             Request denied. Possible error codes:
             `insufficient_scope` (the token lacks the `orders:write` scope),
             `order_not_editable` (the order is past its editable stage, e.g. it has
-            entered `processing`), `ip_restricted`, `api_version_mismatch`.
+            entered `processing`), `ip_restricted`, `ip_whitelist_required`, `api_version_mismatch`.
             Note: `order_not_editable` is a state issue, not a missing scope — do not
             mistake it for an authorization problem.
           content:
@@ -1560,9 +2084,174 @@ paths:
                     success: false
                     message: "order_not_editable"
         "404":
+          description: |
+            The order does not exist or does not belong to the merchant; or a warehouse,
+            shipping type, sales channel, or item inventory type could not be resolved
+            (or does not belong to the merchant). When changing `warehouse`, it must be a
+            warehouse the merchant is linked to; a warehouse that exists in the
+            organization but is not linked to the merchant returns this same error and
+            the order is left unchanged. The check is skipped when `warehouse` is omitted
+            or matches the order's current warehouse. Error code: `record_not_found`;
+            when a parameter fails to resolve, `interpolations` identifies the failed
+            parameter (`reference`), the matched column (`field`), and the submitted
+            value (`value`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: record_not_found
+                interpolations:
+                  reference: warehouse
+                  field: name
+                  value: A1
+        "422":
+          description: |
+            Input validation failed. Field validation failures carry per-field details in the `errors` object.
+            When `items` is sent as an array with no object elements (e.g. an empty array, or only `null` or non-object values),
+            the error code is `empty_product` and the order is left unchanged.
+            `fulfillment_has_shipment`: when an unshipped fulfillment of the order already has a shipment (whether or not a
+            tracking number or label has been issued yet), delivery data cannot be changed — recipient name, phone, email, the address fields,
+            store code, note, `scheduled_shipping_date`, delivery date and delivery time; `interpolations.fulfillment_ids` / `fulfillment_numbers`
+            identify the fulfillments. The label was built from the delivery data at that time: have the warehouse delete the shipment,
+            then update. Values equal to the current ones (differing only in leading/trailing whitespace) are not rejected;
+            nothing else in the same request is written either.
+            Exception: a shipment on a platform shipping type whose label is generated by the platform and does not use GoWarehouse's
+            recipient data does not block changing `scheduled_shipping_date` or the delivery date. Changing any other delivery field, items,
+            or another field such as the shipping type or warehouse rebuilds the fulfillments, and a rebuild returns the same code for any
+            shipment, platform-generated labels included.
+            `fulfillment_has_delivery_override`: returned when this update would rebuild the fulfillments (changing items, or a field
+            that rebuilds them such as the shipping type, warehouse or recipient data) and a not-yet-shipped fulfillment of the order
+            (canceled ones included) uses a custom recipient address — one set in the back office when splitting, different from the
+            order's recipient address; `interpolations.fulfillment_ids` / `fulfillment_numbers` identify the fulfillments. Rebuilt
+            fulfillments always ship to the order's recipient address: have the warehouse or merchant switch those fulfillments back
+            to the order address in the back office, then update. Nothing else in the same request is written. Changing only
+            `scheduled_shipping_date` or invoice fields does not rebuild the fulfillments and is not rejected. The API neither
+            exposes nor accepts the custom recipient address.
+            When `name` is sent but blank, the error code is `order_update_failed` with
+            `errors.name[].message = "blank"`; when it is changed to a number already used
+            by another order of the same merchant, `order_update_failed` with
+            `errors.name[].message = "taken"`. In both cases the order is left unchanged.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ErrorResponse"
+                  - type: object
+                    properties:
+                      errors:
+                        type: object
+                        description: Field-level validation errors (keys are field names, values are arrays of error details).
+                        additionalProperties:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              message:
+                                type: string
+                              interpolations:
+                                type: object
+                                additionalProperties: true
+              examples:
+                empty_product:
+                  summary: items has no object elements
+                  value:
+                    success: false
+                    message: "empty_product"
+                name_blank:
+                  summary: Order number is blank
+                  value:
+                    success: false
+                    message: "order_update_failed"
+                    errors:
+                      name:
+                        - message: "blank"
+                          interpolations: {}
+                name_taken:
+                  summary: Order number already used by another order of the merchant
+                  value:
+                    success: false
+                    message: "order_update_failed"
+                    errors:
+                      name:
+                        - message: "taken"
+                          interpolations: {}
+                validation_failed:
+                  summary: Field validation failed
+                  value:
+                    success: false
+                    message: "validation_failed"
+                    errors:
+                      sku:
+                        - message: "taken"
+                          interpolations: {}
+                      name:
+                        - message: "blank"
+                          interpolations: {}
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /orders/{id}/recheck_stock:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+    post:
+      operationId: recheckOrderStock
+      tags: [Orders]
+      summary: Recheck order stock
+      description: |
+        Synchronously retries inventory allocation for one order. This is a **write operation**, not a read-only stock check.
+        Existing reservations on inventory-mutable fulfillments are released and reallocated using the merchant/sales-channel allocation policy.
+        Only `pending`, `allocated`, `partial_allocated`, `out_of_stock`, and `partial_shipped` orders are accepted; the state is checked again under the allocation locks.
+        Processing, shipped, and canceled fulfillments are not reallocated. Shared fulfillments follow the existing allocation policy and may affect other orders sharing them.
+        The operation does not ship the order, resume canceled orders, or resolve unknown products. Unresolved products keep allocation paused.
+
+        No request body is required. The response contains the order ID and resulting status.
+        HTTP 200 means the check completed, **not** that all stock is available: the status may remain `out_of_stock` or `partial_allocated`.
+        Inventory lock contention may also temporarily produce an out-of-stock result.
+        Repeated requests recalculate against current stock without accumulating duplicate reservations; the allocated batches may change.
+        An audit entry and API log are recorded. To inspect line-level results, call `GET /orders/{id}` with `orders:read`.
+
+        **Required scope:** `orders:write`
+      responses:
+        "200":
+          description: Stock recheck completed; inspect data.status for the allocation result.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: object
+                        required: [id, status]
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+                          status:
+                            type: string
+                            enum: [pending, allocated, partial_allocated, out_of_stock, partial_shipped]
+              example:
+                success: true
+                data:
+                  id: "01901234-5678-7000-8000-000000000001"
+                  status: allocated
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
           $ref: "#/components/responses/NotFound"
         "422":
-          $ref: "#/components/responses/ValidationError"
+          description: |
+            The order is not eligible for stock rechecking, including a state change while waiting for locks. Error code: `invalid_order_status`. A concurrent fulfillment split/merge may return `stale_shipping_scope`; fetch the order again before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -1615,6 +2304,21 @@ paths:
       tags: [Inventories]
       summary: List inventory batches
       description: |
+        **Retired products are excluded by default** in v1, 2026-09, and 2026-10.
+        For historical reconciliation, set `include_retired=true`; `product_retired_at`
+        identifies the product's retirement time. Exact `sku` lookup always resolves
+        only live products, even with this option. Use `product_id` or omit SKU for
+        history; distinguish reused SKUs by `product_id`.
+        Retirement alone does not advance inventory `updated_at` or emit `inventory.updated`.
+        Also synchronize retirement markers through `GET /products?include_retired=true`
+        with product update time windows (requires `products:read`). Later inventory webhooks
+        must still be interpreted using the product's retirement state, without relisting it.
+        For complete reconciliation, keep `include_retired=true` and read every page.
+
+        Use `status=in_stock` for normal batches, or `status=in_stock,blocked` for
+        physical stock batches. Omitting status still includes depleted and blocked
+        batches; in_stock does not guarantee a positive available_quantity.
+
         Returns a paginated list of inventory **batches** for the authenticated merchant.
 
         **One Inventory record is one batch of goods, not a product's level at a warehouse.**
@@ -1644,6 +2348,13 @@ paths:
 
         **Required scope:** `inventories:read`
       parameters:
+        - name: include_retired
+          in: query
+          required: false
+          description: Excludes retired products by default. Set true for historical reconciliation or synchronization. Only true/false are accepted; blank or other values return 422.
+          schema:
+            type: boolean
+            default: false
         - name: ids
           in: query
           required: false
@@ -1844,6 +2555,17 @@ paths:
       tags: [Inventories]
       summary: List inventory levels
       description: |
+        **Retired products are excluded by default** in v1, 2026-09, and 2026-10.
+        For historical reconciliation, set `include_retired=true`; `product_retired_at`
+        identifies the product's retirement time. Exact `sku` lookup always resolves
+        only live products, even with this option. Use `product_id` or omit SKU for
+        history; distinguish reused SKUs by `product_id`.
+        Retirement alone does not advance inventory `updated_at` or emit `inventory.updated`.
+        Also synchronize retirement markers through `GET /products?include_retired=true`
+        with product update time windows (requires `products:read`). Later inventory webhooks
+        must still be interpreted using the product's retirement state, without relisting it.
+        For complete reconciliation, keep `include_retired=true` and read every page.
+
         Returns inventory levels at the (product, warehouse, inventory_type) level — "how much
         of this SKU, of this type, can I sell from this warehouse". Each row aggregates the
         batches of that triple. Sellable fields count only `status=in_stock`; physical
@@ -1883,6 +2605,13 @@ paths:
 
         **Required scope:** `inventories:read`
       parameters:
+        - name: include_retired
+          in: query
+          required: false
+          description: Excludes retired products by default. Set true for historical reconciliation or synchronization. Only true/false are accepted; blank or other values return 422.
+          schema:
+            type: boolean
+            default: false
         - name: sku
           in: query
           required: false
@@ -2584,7 +3313,9 @@ paths:
         "422":
           description: |
             Input validation failed. Error codes: `empty_product` (no items),
-            `inbound_create_failed` (field validation failed, see `errors`).
+            `inbound_create_failed` (field validation failed, see `errors`),
+            `product_deactivated` (an item's product is deactivated; `interpolations` carries
+            `sku` and `product_name`. Deactivation is reversible: reactivate the product and resend).
           content:
             application/json:
               schema:
@@ -2648,7 +3379,8 @@ paths:
         `inbound_not_editable` error code.
 
         When `items` is provided it **replaces all line items**: existing items are
-        removed and rebuilt from the provided list. Omit `items` to leave them unchanged.
+        removed and rebuilt from the provided list. Omit `items` or send `null` to leave them
+        unchanged; an empty array returns `422 empty_product`.
 
         **Required scope:** `inbounds:write`
       requestBody:
@@ -2662,11 +3394,14 @@ paths:
                   properties:
                     items:
                       type: array
+                      nullable: true
                       items:
                         $ref: "#/components/schemas/InboundItemInput"
                       description: |
                         When provided, fully replaces the inbound's line items.
-                        Omit this field to leave items unchanged.
+                        Omit this field or send `null` to leave items unchanged.
+                        An array with no object elements (e.g. an empty array, or only `null` or non-object values)
+                        returns `422 empty_product` and leaves the inbound unchanged.
       responses:
         "200":
           description: The updated inbound (returns the inbound ID).
@@ -2699,7 +3434,48 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "422":
-          $ref: "#/components/responses/ValidationError"
+          description: |
+            Input validation failed. Error codes include: `validation_failed` (inbound field validation failed,
+            see `errors`), `inbound_update_failed` (an item's `custom_attributes` failed validation, e.g. an
+            undefined attribute; see `errors`), `empty_product` (`items` was sent as an array with no object elements, e.g. an empty
+            array, or only `null` or non-object values; the inbound is left unchanged), `product_deactivated`
+            (a replacement item's product is deactivated; `interpolations` carries `sku` and
+            `product_name`. Reactivate the product and resend).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ErrorResponse"
+                  - type: object
+                    properties:
+                      errors:
+                        type: object
+                        description: Field-level validation errors (keys are field names, values are arrays of error details).
+                        additionalProperties:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              message:
+                                type: string
+                              interpolations:
+                                type: object
+                                additionalProperties: true
+              examples:
+                empty_product:
+                  summary: items has no object elements
+                  value:
+                    success: false
+                    message: "empty_product"
+                validation_failed:
+                  summary: Field validation failed
+                  value:
+                    success: false
+                    message: "validation_failed"
+                    errors:
+                      "inbound_items.custom_attributes":
+                        - message: "custom_attributes_must_be_a_hash"
+                          interpolations: {}
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3014,6 +3790,139 @@ paths:
         "429":
           $ref: "#/components/responses/RateLimited"
 
+    post:
+      operationId: createReturnOrder
+      tags: [ReturnOrders]
+      summary: Create a return order
+      description: |
+        Creates a return order (an advance notice of returned goods) with at least one line item.
+        The new return order starts in `pending`.
+
+        `name` (the return order number) must be unique within the merchant, so it works as an
+        idempotency key for ERP retries: resending the same `name` returns 422 `create_failed`
+        (`errors.name[].message` is `taken`) and never creates a duplicate, which tells the
+        caller the order already exists.
+
+        Every reference (source order, warehouse, product SKU, inventory type) is resolved
+        before anything is written. If any reference is not found, or any line is invalid,
+        no return order is created at all.
+
+        `order` is the **source order number** (not an ID) and must belong to the same merchant;
+        omit it for a return with no source order. `warehouse` must be a warehouse available to
+        the merchant; the merchant's default warehouse is used when omitted.
+
+        **Required scope:** `return_orders:write`. Write does not imply read: to look up the
+        receiving result with `GET /return_orders/{id}` after creating, the credential must hold
+        both `return_orders:read` and `return_orders:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReturnOrderInput"
+            example:
+              name: "RO-20260610-001"
+              order: "ORD-20260601-001"
+              warehouse: "Taipei"
+              note: "Customer returned defective goods"
+              items:
+                - sku: "TEA-500"
+                  inventory_type: "GOOD"
+                  quantity: 2
+                  batch: "B20260601"
+                  expiration_date: "2027-06-01"
+                  identifier: "LINE-1"
+                - sku: "BEAN-1KG"
+                  inventory_type: "DAMAGED"
+                  quantity: 1
+      responses:
+        "200":
+          description: The created return order (its ID is returned).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+                            description: ID of the new return order.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            The source order, warehouse, product SKU or inventory type does not exist (or does not
+            belong to the merchant). The error code is always `record_not_found`, and
+            `interpolations` names the failed parameter (`reference`), the lookup field (`field`)
+            and the value that was sent (`value`): `reference` is `order` / `warehouse`
+            (matched on `name`), `product` (matched on `sku`) or `inventory_type` (matched on `code`).
+            A warehouse name that exists but is not available to the merchant also returns the
+            `warehouse` 404. A line whose `sku` is missing, `null` or blank is not a 404: it returns
+            422 `invalid_parameter`. Only a `sku` that has a value but matches no product returns the
+            `product` 404.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "product"
+                  field: "sku"
+                  value: "NO-SUCH-SKU"
+        "422":
+          description: |
+            Input validation failed. Error codes:
+
+            - `invalid_parameter` — wrong type or format. `interpolations` carries `parameter`
+              (for example `items[0].quantity`), `value` and `expected`. `quantity` must be a JSON
+              integer (the string `"2"` and `2.0` are both rejected); dates must be `YYYY-MM-DD`.
+              A line whose `sku` is missing, `null` or blank also returns this code, with `parameter`
+              `items[N].sku` and `expected` `non-empty string`.
+            - `empty_product` — `items` is missing or an empty array.
+            - `create_failed` — field validation failed; see `errors`: blank (`name`: `blank`) or
+              duplicate (`name`: `taken`) number, missing inventory type
+              (`return_order_items.inventory_type`), or a retired product with no source document
+              to justify it (`return_order_items.product_id`: `product_retired`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                invalid_parameter:
+                  summary: Quantity is not an integer
+                  value:
+                    success: false
+                    message: "invalid_parameter"
+                    interpolations:
+                      parameter: "items[0].quantity"
+                      value: "2.5"
+                      expected: "integer between 1 and 2147483647"
+                empty_product:
+                  summary: No line items
+                  value:
+                    success: false
+                    message: "empty_product"
+                create_failed:
+                  summary: Duplicate return order number
+                  value:
+                    success: false
+                    message: "create_failed"
+                    errors:
+                      name:
+                        - message: "taken"
+                          interpolations: {}
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
   /return_orders/{id}:
     parameters:
       - $ref: "#/components/parameters/ResourceId"
@@ -3067,6 +3976,770 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateReturnOrder
+      tags: [ReturnOrders]
+      summary: Update a return order
+      description: |
+        Updates the note and line items of a return order. `PUT` is a compatibility alias with
+        the same behavior as `PATCH`.
+
+        **Only `note` and `items` can be changed.** `name`, `extra_name`, `order`, `warehouse` and `status`
+        can never be changed; they are ignored if sent, without an error.
+
+        - `note`: omitted or `null` means unchanged; an empty string `""` clears it.
+        - `items`: omitted or `null` means unchanged. Once provided it **replaces the whole set**:
+          every existing line is removed and rebuilt from the new list, each line using the same
+          format as on create. An empty array `[]` returns 422 `empty_product`.
+
+        The return order must still be `pending` with no un-canceled return receipt under it.
+        Once the warehouse has started receiving it can no longer be edited and the call returns
+        403 `return_order_not_editable`. Replacing `items` is also refused when any receiving line,
+        including one kept on a canceled return receipt, still points to a line of this return order
+        (for example a return order that was received, then canceled and resumed); an update that
+        sends only `note` is not affected by this last rule.
+
+        **Required scope:** `return_orders:write`. Write does not imply read.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReturnOrderUpdateInput"
+            example:
+              note: "Customer is returning 3 instead"
+              items:
+                - sku: "TEA-500"
+                  inventory_type: "GOOD"
+                  quantity: 3
+      responses:
+        "200":
+          description: The updated return order (its ID is returned).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            format: uuid
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The token lacks the scope (`insufficient_scope`), or the return order can no longer be
+            edited (`return_order_not_editable`). Reasons for the latter:
+
+            - It is no longer `pending`.
+            - It still has a return receipt that has not been canceled.
+            - The request carries `items`, and some receiving line (including one kept on a
+              canceled return receipt) still points to a line of this return order. This is the case
+              for a return order that was received, then canceled and resumed: it is back in
+              `pending` with no active return receipt, yet replacing `items` would delete lines the
+              receiving history still references. This reason applies only when `items` is sent;
+              the same return order still accepts an update that changes only `note`.
+
+            The first two reasons apply to every PATCH, including one that sends only `note`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "return_order_not_editable"
+        "404":
+          description: |
+            The return order does not exist (or does not belong to the merchant), or a product SKU /
+            inventory type in `items` was not found. The error code is `record_not_found`; for a
+            line reference, `interpolations` carries `reference` (`product` / `inventory_type`),
+            `field` and `value`. A line whose `sku` is missing, `null` or blank is not a 404: it
+            returns 422 `invalid_parameter`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+        "422":
+          description: |
+            Input validation failed and the return order is left unchanged. Error codes:
+
+            - `invalid_parameter` — wrong type or format (`note` is not a string, `items` is not an
+              array, a line `sku` is missing, `null` or blank (`parameter` is `items[N].sku`), a line
+              `quantity` is not an integer of 1 or more, a malformed date, and so on).
+            - `empty_product` — `items` is an empty array.
+            - `update_failed` — field validation failed; see `errors` (for example a retired
+              product with no source document: `return_order_items.product_id`: `product_retired`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "empty_product"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /return_orders/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: cancelReturnOrder
+      tags: [ReturnOrders]
+      summary: Cancel a return order
+      description: |
+        Cancels a return order. `pending`, `partial_received` and `received` can be canceled,
+        matching the merchant admin; `done` and `canceled` cannot. There is no request body.
+
+        **Side effects of canceling:**
+
+        - Return receipts under it that have not been converted to an inbound are voided with it.
+        - Fees already billed for those receipts are reversed.
+
+        If any receipt under the return order has already been converted to an inbound, or its
+        billing statement is already settled, the whole return order cannot be canceled (see 422).
+        An operation log entry is created automatically.
+
+        **Required scope:** `return_orders:write`
+      responses:
+        "200":
+          description: The return order was canceled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            The return order cannot be canceled. The error code tells the reason. Retrying will not
+            succeed for the first three; the last one is transient and can be retried:
+
+            - `invalid_return_order_status` — the status does not allow it (`done` or `canceled`,
+              including resending to an already canceled order). A status mismatch is reported
+              ahead of the two reasons below.
+            - `return_order_receipt_billing_settled` — a receipt under it has a settled billing
+              statement; use a manual billing adjustment instead.
+            - `return_order_cancel_receipts_inbound_bound` — a receipt under it has already been
+              converted to an inbound.
+            - `billing_locked_try_again` — **retryable.** Reversing the fees billed for a receipt
+              under it waited about 10 seconds for the billing statement lock and gave up, because
+              that statement was being processed at that moment. The cancellation is rolled back and
+              the return order keeps its status; resend the same request after a short wait.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_return_order_status"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /return_orders/{id}/resume:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    post:
+      operationId: resumeReturnOrder
+      tags: [ReturnOrders]
+      summary: Resume a return order
+      description: |
+        Resumes a canceled return order. Only `canceled` can be resumed, and the status goes back
+        to `pending`, matching the merchant admin; any other status cannot be resumed (see 422).
+        There is no request body.
+
+        Return receipts that were voided and fees that were reversed by the cancellation are not
+        restored, so the resumed return order has to be received again. An operation log entry is
+        created automatically.
+
+
+        **Required scope:** `return_orders:write`
+      responses:
+        "200":
+          description: The return order was resumed to `pending`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: |
+            The return order cannot be resumed: `invalid_return_order_status` — only `canceled`
+            can be resumed; any other status (`pending`, `partial_received`, `received`, `done`)
+            will not succeed on retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_return_order_status"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  # ---------------------------------------------------------------------------
+  # Work Orders
+  # ---------------------------------------------------------------------------
+  /work_orders:
+    get:
+      operationId: listWorkOrders
+      tags: [WorkOrders]
+      summary: List work orders
+      description: |
+        Returns a paginated list of the authenticated merchant's work orders (with input and output
+        items), always ordered by `id` descending.
+
+        Each work order carries the latest `status` as advanced by the warehouse and the `allocated_quantity`
+        of its input items, so you can follow `draft` → `allocated` / `out_of_stock` → `processing` →
+        `completed`.
+
+        A malformed time / date parameter always returns 422 and is never silently ignored —
+        otherwise a mistyped `updated_at_min` would quietly degrade into a full query while the caller
+        believes it received a delta. Calendar-invalid dates such as `2026-02-31` are errors too
+        (they are not rolled over to 3/3). A filter that is given without a usable value (empty string,
+        only commas) also returns 422; it is not treated as "no filter" or "no results".
+
+        **Required scope:** `work_orders:read`
+      parameters:
+        - name: ids
+          in: query
+          required: false
+          description: Batch ID lookup, comma-separated UUIDs.
+          schema:
+            type: string
+          example: "uuid1,uuid2"
+        - name: status
+          in: query
+          required: false
+          description: |
+            Filter by work order status, comma-separated for multiple values.
+            Allowed values: `draft`, `out_of_stock`, `allocated`, `processing`, `completed`, `canceled`.
+            An unknown value returns `422 invalid_parameter`.
+          schema:
+            type: string
+          example: "out_of_stock,allocated"
+        - name: name
+          in: query
+          required: false
+          description: Search by work order number (partial match).
+          schema:
+            type: string
+        - name: warehouse
+          in: query
+          required: false
+          description: Filter by warehouse name, comma-separated for multiple names. An unknown name returns `404 record_not_found`.
+          schema:
+            type: string
+        - name: scheduled_at_min
+          in: query
+          required: false
+          description: Scheduled processing time, start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: scheduled_at_max
+          in: query
+          required: false
+          description: Scheduled processing time, end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_min
+          in: query
+          required: false
+          description: Creation time, start (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: created_at_max
+          in: query
+          required: false
+          description: Creation time, end (ISO 8601).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_min
+          in: query
+          required: false
+          description: |
+            Last update time, start (ISO 8601). Only a change to the work order itself (its status or header fields)
+            is guaranteed to advance `updated_at`. A change to its items (including the warehouse changing an input
+            quantity and re-allocating, or the `allocated_quantity` of an item) is **not** guaranteed to show up here, so
+            an incremental sync with this filter can miss it. To detect item changes, poll the single work order
+            (`GET /work_orders/{id}`).
+          schema:
+            type: string
+            format: date-time
+        - name: updated_at_max
+          in: query
+          required: false
+          description: Last update time, end (ISO 8601). Same caveat as `updated_at_min` (item changes are not guaranteed to advance `updated_at`).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/SinceId"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Paginated list of work orders.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/WorkOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/WorkOrderForbidden"
+        "404":
+          description: |
+            A warehouse name in the `warehouse` filter does not exist (or does not belong to the merchant).
+            Error code `record_not_found`; `interpolations` carries `reference`, `field` and the unmatched `value`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "warehouse"
+                  field: "name"
+                  value: "NO-SUCH-WAREHOUSE"
+        "422":
+          description: |
+            Invalid filter parameter. Error code: `invalid_parameter` (unknown `status`, malformed time
+            value, invalid `since_id` cursor, or a parameter given without a usable value;
+            `interpolations.parameter` names the parameter).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_parameter"
+                interpolations:
+                  parameter: "status"
+                  value: "allocate"
+                  expected: "draft,out_of_stock,allocated,processing,completed,canceled"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      operationId: createWorkOrder
+      tags: [WorkOrders]
+      summary: Create work order
+      description: |
+        Creates a work order. It is **always created as a `draft`: nothing is allocated and no stock is
+        held**. On success the HTTP status is `200` (not `201`) and the response is the full work order;
+        `allocated_quantity` of the input items is `0`.
+
+        Allocation is a warehouse action: only after the warehouse confirms does the work order move to
+        `allocated` or `out_of_stock` (stock was short when the warehouse allocated), then `processing` and
+        `completed`. There is no merchant-side endpoint to allocate, cancel, pick or complete — use `GET` to follow
+        the status. For that reason, insufficient stock is not an error at creation.
+
+        **Input rules:**
+        - `name` is required and must be unique within the merchant. Resending the same name returns
+          `422 validation_failed` (`errors.name[].message` is `taken`), so it can serve as an idempotency key.
+          When two requests with the same name arrive **at the same time**, the later one may return
+          `422 duplicate_record`, which likewise means that number was already created.
+        - `items` needs at least one entry, and at least one must have `role` `input` (material to be
+          consumed). A work order without input items has nothing to allocate and is rejected; `output`-only
+          or empty arrays return 422.
+        - `items[].quantity` must be an integer from 0 to 2147483647, and at least 1 on `role: input` (0 is
+          rejected). Every item must send it, `role: output` included: omitting it returns `422 invalid_parameter`
+          (an explicit `0` is allowed on output). A fractional value (such as `2.5`), a scientific-notation string
+          (such as `"1e3"`) or a value above the limit returns `422 invalid_parameter` and is never truncated.
+        - On input items, `batch`, `manufacturing_date`, `expiration_date` and `custom_attributes` are the
+          conditions the **warehouse uses to match stock when it allocates**; leaving one out does not always
+          mean "no restriction", and the fields differ — see `WorkOrderItemInput`.
+        - `items[].custom_attributes` must be an object or `null`; arrays, strings and other types return
+          `422 invalid_parameter` (`interpolations.parameter` is `items[i].custom_attributes`).
+        - Request shape: `name`, `scheduled_at`, `notes`, `warehouse` and an item's `sku`, `role`, `quantity`,
+          `inventory_type`, `batch`, `expiration_date`, `manufacturing_date`, `note` accept only a string or a
+          number (or `null`). An array, object or boolean returns `422 invalid_parameter` and
+          `interpolations.parameter` points at the field (such as `warehouse` or `items[i].batch`); it is never
+          dropped silently. An item key outside those fields and `custom_attributes` (a typo such as `lot` or
+          `expiry_date`) also returns `422 invalid_parameter` (`items[i].<key>`). The response-only item fields
+          `id`, `product_name` and `allocated_quantity` are ignored, so an item copied from a GET response can be
+          sent back. Unknown top-level fields (such as `status` or `input_items`) are ignored.
+        - `warehouse` is given by warehouse name; when omitted, the merchant's default warehouse is used.
+          While the work order is still a `draft` you can change it with `PATCH`.
+        - Fee fields are not accepted or written.
+
+        **Required scope:** `work_orders:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkOrderCreateInput"
+            example:
+              name: "WO-20260610-001"
+              warehouse: "Taipei Warehouse"
+              scheduled_at: "2026-06-12T09:00:00Z"
+              notes: "Gift set assembly"
+              items:
+                - sku: "TEA-500"
+                  role: "input"
+                  quantity: 10
+                  inventory_type: "GOOD"
+                  batch: "B20260601"
+                - sku: "GIFT-BOX"
+                  role: "input"
+                  quantity: 5
+                  inventory_type: "GOOD"
+                - sku: "TEA-GIFT-SET"
+                  role: "output"
+                  quantity: 5
+                  inventory_type: "GOOD"
+      responses:
+        "200":
+          description: The created work order (full content). `status` is always `draft` and `allocated_quantity` of the input items is `0`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/WorkOrder"
+              example:
+                success: true
+                message: ""
+                data:
+                  id: "a3f2c1d0-5b6e-4f7a-8c9d-0e1f2a3b4c5d"
+                  name: "WO-20260610-001"
+                  status: "draft"
+                  warehouse_id: "b4a3d2e1-6c7f-4a8b-9d0e-1f2a3b4c5d6e"
+                  warehouse: "Taipei Warehouse"
+                  scheduled_at: "2026-06-12T09:00:00.000Z"
+                  completed_at: null
+                  notes: "Gift set assembly"
+                  production_inbound_id: null
+                  production_inbound: null
+                  created_at: "2026-06-10T03:21:45.000Z"
+                  updated_at: "2026-06-10T03:21:45.000Z"
+                  input_items:
+                    - id: "c5b4e3f2-7d8a-4b9c-8e1f-2a3b4c5d6e7f"
+                      sku: "TEA-500"
+                      product_name: "Mountain Tea 500g"
+                      inventory_type: "GOOD"
+                      quantity: 10
+                      batch: "B20260601"
+                      expiration_date: null
+                      manufacturing_date: null
+                      note: null
+                      custom_attributes: {}
+                      allocated_quantity: 0
+                  output_items:
+                    - id: "d6c5f4a3-8e9b-4cad-9f20-3b4c5d6e7f80"
+                      sku: "TEA-GIFT-SET"
+                      product_name: "Tea Gift Set"
+                      inventory_type: "GOOD"
+                      quantity: 5
+                      batch: null
+                      expiration_date: null
+                      manufacturing_date: null
+                      note: null
+                      custom_attributes: {}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/WorkOrderForbidden"
+        "404":
+          description: |
+            An item SKU (including retired products), inventory type code or warehouse does not exist
+            (or does not belong to the merchant). The error code is always `record_not_found`;
+            `interpolations` names the failed parameter (`reference`: `product` / `inventory_type` /
+            `warehouse`), the lookup field (`field`) and the submitted value (`value`).
+            A warehouse whose name exists but is not linked to the merchant also returns the `warehouse` 404.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+                interpolations:
+                  reference: "product"
+                  field: "sku"
+                  value: "NO-SUCH-SKU"
+        "422":
+          description: |
+            Input validation failed; no work order is created. Error codes:
+
+            - `validation_failed` — field validation failed, see `errors`: missing `name` (`blank`),
+              duplicate `name` (`taken`), `custom_attributes` containing a key the merchant has not
+              defined (`undefined_attribute`), etc.
+            - `duplicate_record` — another request with the same `name` was created at the same time and this
+              one was stopped by the database uniqueness constraint (concurrent resend).
+            - `empty_product` — `items` is missing or an empty array.
+            - `invalid_parameter` — an invalid value; `interpolations.parameter` points at it (for example
+              `items[0].quantity`): `items` is not an array, no item with `role: input`, `role` missing or unknown, missing
+              `inventory_type`, a `quantity` that is not a whole number, above 2147483647, or (on `role: input`) below 1
+              or omitted, an `expiration_date` / `manufacturing_date`
+              that is not a real `YYYY-MM-DD` date, a `custom_attributes` that is neither an object nor `null`
+              (`items[i].custom_attributes`), a `scheduled_at` that is not ISO 8601, a field sent as an array,
+              object or boolean, an item that is not an object, or an item key that is not recognized.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                validation_failed:
+                  summary: A work order with the same name already exists
+                  value:
+                    success: false
+                    message: "validation_failed"
+                    errors:
+                      name:
+                        - message: "taken"
+                          interpolations:
+                            value: "WO-20260610-001"
+                fractional_quantity:
+                  summary: Quantity is not an integer
+                  value:
+                    success: false
+                    message: "invalid_parameter"
+                    interpolations:
+                      parameter: "items[0].quantity"
+                      value: "2.5"
+                      expected: "whole number between 1 and 2147483647"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /work_orders/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+
+    get:
+      operationId: getWorkOrder
+      tags: [WorkOrders]
+      summary: Get work order
+      description: |
+        Returns a single work order by ID, with its input items (`input_items`, carrying
+        `allocated_quantity`) and output items (`output_items`).
+
+        - `status` is the latest status as advanced by the warehouse. `allocated_quantity` is the allocated
+          quantity that is still reserved (not yet consumed by processing), produced when the warehouse
+          confirms the allocation: it is `0` for `draft`, `out_of_stock` and `canceled`; for `allocated` and
+          `processing` it is the quantity the warehouse allocated; for `completed` it is `0` again because the
+          allocation has been consumed by processing.
+        - `output_items` only carry planned quantities. After processing, the actual finished quantity is on
+          the completion inbound: call `GET /inbounds/{id}` (requires `inbounds:read`) with
+          `production_inbound_id` to get the received quantity.
+
+        **Required scope:** `work_orders:read`
+      parameters:
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Work order details.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/WorkOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/WorkOrderForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    patch:
+      operationId: updateWorkOrder
+      tags: [WorkOrders]
+      summary: Update work order
+      description: |
+        Updates a work order's header or items. **Only a `draft` can be updated**; any status the warehouse
+        has moved the work order to (`allocated`, `out_of_stock`, `processing`, `completed`, `canceled`)
+        always returns **`422 work_order_not_editable`**, not `403` (unlike the `403` of the inbound
+        `inbound_not_editable` and order `order_not_editable`; see the WorkOrders tag description), and
+        nothing changes. The status is checked after the work order lock is taken, so when this races with the
+        warehouse confirming the allocation the merchant gets a 422 and never edits an already allocated work order.
+
+        An update **does not allocate and holds no stock**.
+
+        **Field semantics:** omitted or `null` fields are left unchanged.
+        - `items` has **replace-all** semantics: not sending the `items` key = items unchanged; once it is
+          sent (including an empty array) it replaces everything — all existing items are removed and
+          rebuilt from the new list (item `id`s change). The rules match create: an empty array returns
+          `422 empty_product`, and at least one item must have `role: input`.
+        - `warehouse` can be changed to another warehouse the merchant works with (a draft has no allocation and
+          holds no stock, so moving it is safe). Sending the same warehouse name as the current one, `null` or an
+          empty string is treated as no change (handy when you GET and send the whole object back); a name that
+          cannot be found, or a warehouse the merchant does not work with, returns `404 record_not_found`.
+        - `items[].quantity` must be an integer from 0 to 2147483647, and at least 1 on `role: input`; it must be
+          sent on every item. Anything else returns `422 invalid_parameter`.
+        - Field shapes and unrecognized item keys follow the same rules as create (an array, object or boolean
+          value, or an unrecognized item key, returns `422 invalid_parameter`).
+        - On input items, `batch`, `manufacturing_date`, `expiration_date` and `custom_attributes` are the
+          conditions the warehouse uses to match stock when it allocates; see `WorkOrderItemInput`.
+        - Fee fields are not accepted or written; `status` cannot be changed through the API.
+
+        **Required scope:** `work_orders:write`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkOrderUpdateInput"
+            example:
+              notes: "Rush"
+              items:
+                - sku: "TEA-500"
+                  role: "input"
+                  quantity: 6
+                  inventory_type: "GOOD"
+                - sku: "TEA-GIFT-SET"
+                  role: "output"
+                  quantity: 3
+                  inventory_type: "GOOD"
+      responses:
+        "200":
+          description: The updated work order (full content); `status` is still `draft`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessResponse"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/WorkOrder"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/WorkOrderForbidden"
+        "404":
+          description: |
+            The work order does not exist (or does not belong to the merchant), or an item SKU /
+            inventory type code / `warehouse` cannot be found. Error code `record_not_found`; when a
+            reference cannot be resolved, `interpolations` carries `reference`, `field` and `value`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: |
+            The update failed; the work order and its items stay as they were. Error codes:
+
+            - `work_order_not_editable` — the work order is not a `draft` (the warehouse has moved it to `allocated`,
+              `out_of_stock`, `processing`, `completed` or `canceled`).
+            - `empty_product` — `items: []` was sent.
+            - `invalid_parameter` — `items` is not an array, no item with `role: input`, `role` / `inventory_type` missing or
+              invalid, a `quantity` that is not a whole number, above 2147483647, or (on `role: input`) below 1
+              or omitted, a malformed date, a `custom_attributes` that is neither an object nor `null`
+              (`items[i].custom_attributes`), a `scheduled_at` that is not ISO 8601, a field sent as an array,
+              object or boolean, an item that is not an object, or an item key that is not recognized.
+            - `validation_failed` — field validation failed, see `errors` (for example a `name` that
+              duplicates another work order).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                work_order_not_editable:
+                  summary: A work order the warehouse has already advanced cannot be edited by the merchant
+                  value:
+                    success: false
+                    message: "work_order_not_editable"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    delete:
+      operationId: deleteWorkOrder
+      tags: [WorkOrders]
+      summary: Delete (withdraw) a draft work order
+      description: |
+        Withdraws a **draft** work order. A draft has no allocation and holds no stock, so withdrawing it simply
+        deletes the record; there is no stock to release. It is not a status transition — the work order does not
+        become `canceled`. An audit record is kept after deletion.
+
+        **Only `draft` can be withdrawn:** any status the warehouse has moved the work order to (`allocated`,
+        `out_of_stock`, `processing`, `completed`, `canceled`) returns **`422 invalid_work_order_status`**, not
+        `403` (see the WorkOrders tag description), and the work order stays as it was. The status is checked
+        after the work order lock is taken, so when this races with the warehouse confirming the allocation the
+        merchant gets a 422 and never deletes an already allocated work order.
+
+        **Not idempotent:** once deleted the record no longer exists, so a second `DELETE` of the same `id`
+        returns `404 record_not_found` (not `200`).
+
+        **Required scope:** `work_orders:write`
+      responses:
+        "200":
+          description: The draft was withdrawn (the record was deleted).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuccessResponse"
+              example:
+                success: true
+                message: ""
+                data: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/WorkOrderForbidden"
+        "404":
+          description: |
+            The work order does not exist, does not belong to the merchant, or was already withdrawn (a repeated
+            `DELETE`). Error code `record_not_found`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "record_not_found"
+        "422":
+          description: |
+            The work order is not a `draft` and cannot be withdrawn by the merchant. Error code
+            `invalid_work_order_status` (`allocated`, `out_of_stock`, `processing`, `completed`, `canceled`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                success: false
+                message: "invalid_work_order_status"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3170,8 +4843,8 @@ paths:
                 success: false
                 message: "webhook_event_not_supported"
                 interpolations:
-                  events: "order.created"
-                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received"
+                  events: "order.refunded"
+                  supported: "order.created, order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received, fulfillment.updated"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3257,8 +4930,8 @@ paths:
                 success: false
                 message: "webhook_event_not_supported"
                 interpolations:
-                  events: "order.created"
-                  supported: "order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received"
+                  events: "order.refunded"
+                  supported: "order.created, order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received, fulfillment.updated"
         "429":
           $ref: "#/components/responses/RateLimited"
 
@@ -3483,6 +5156,7 @@ components:
         Request denied. Possible error codes:
         `insufficient_scope` (the token lacks the required scope for this operation),
         `ip_restricted` (the source IP is not in this integration's IP allowlist),
+        `ip_whitelist_required` (the integration has no IP allowlist configured and its grace period has ended),
         `api_version_mismatch` (the credential surface does not match this endpoint: formal/legacy or different legacy versions).
       content:
         application/json:
@@ -3501,6 +5175,11 @@ components:
                 message: "ip_restricted"
                 interpolations:
                   ip: "203.0.113.10"
+            ip_whitelist_required:
+              summary: No IP allowlist configured and grace period ended
+              value:
+                success: false
+                message: "ip_whitelist_required"
             api_version_mismatch:
               summary: API version mismatch
               value:
@@ -3589,6 +5268,36 @@ components:
               name:
                 - message: "blank"
                   interpolations: {}
+
+    WorkOrderForbidden:
+      description: |
+        Request denied. Possible error codes:
+        `feature_not_available` (the organization's plan does not include work orders: closed on Standard,
+        open on Advanced and above; `interpolations.feature` is `work_orders` and `interpolations.current_plan` is the organization's current plan name; checked before the scope check),
+        `insufficient_scope` (the token lacks `work_orders:read` or `work_orders:write`),
+        `ip_restricted` (the source IP is not on the allowlist),
+        `ip_whitelist_required` (the integration has no IP allowlist configured and its grace period has ended),
+        `api_version_mismatch` (the credential type does not match this endpoint).
+
+        Note: a work order status that does not allow the operation returns `422`, not `403`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            feature_not_available:
+              summary: The plan does not include work orders
+              value:
+                success: false
+                message: "feature_not_available"
+                interpolations:
+                  feature: "work_orders"
+                  current_plan: "standard"
+            insufficient_scope:
+              summary: Missing the required scope
+              value:
+                success: false
+                message: "insufficient_scope"
 
     RateLimited:
       description: |
@@ -3690,6 +5399,12 @@ components:
       type: object
       description: A product (SKU) in the merchant's catalog.
       properties:
+        retired_at:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: Product retirement time, or null for a live product. Use the product ID as stable identity across retirement and SKU reuse.
         id:
           type: string
           format: uuid
@@ -3892,7 +5607,7 @@ components:
         product_category:
           type: string
           nullable: true
-          description: Product category name.
+          description: Product category name. Only categories the warehouse made available to this merchant are accepted; a name that is not available or does not exist returns the same 404 `record_not_found`, differing only in `interpolations.value`, which echoes the submitted name.
         brand:
           type: string
           nullable: true
@@ -4951,7 +6666,7 @@ components:
       properties:
         name:
           type: string
-          description: Order number or reference code.
+          description: Order number or reference code. Cannot be cleared on update — empty or whitespace-only returns `422 order_update_failed` (`blank`), and a number already used by another order of the same merchant returns `422 order_update_failed` (`taken`).
         receiver_name:
           type: string
           description: Recipient's name.
@@ -5512,6 +7227,12 @@ components:
         have several records. For the aggregated sellable level see `InventoryLevel`
         (`GET /inventory_levels`).
       properties:
+        product_retired_at:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: Product retirement time, or null for a live product. Use the product ID as stable identity across retirement and SKU reuse.
         id:
           type: string
           format: uuid
@@ -6148,6 +7869,141 @@ components:
           format: date-time
           description: Last update timestamp.
 
+    ReturnOrderInput:
+      type: object
+      description: Fields accepted when creating a return order.
+      required: [name, items]
+      properties:
+        name:
+          type: string
+          description: Return order number (unique within the merchant; works as an idempotency key for ERP retries).
+          example: "RO-20260610-001"
+        extra_name:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Other / secondary document number, matching the "Other order number" field in the merchant admin; up to 255 characters. Writable on create only and cannot be changed afterwards.
+        order:
+          type: string
+          nullable: true
+          description: Source order number (not an ID); must belong to the same merchant. Omit for a return with no source order.
+          example: "ORD-20260601-001"
+        warehouse:
+          type: string
+          nullable: true
+          description: Receiving warehouse name; must be a warehouse available to the merchant. The merchant's default warehouse is used when omitted.
+        note:
+          type: string
+          nullable: true
+          description: Note.
+        items:
+          type: array
+          minItems: 1
+          description: Returned line items, at least one.
+          items:
+            $ref: "#/components/schemas/ReturnOrderItemInput"
+
+    ReturnOrderUpdateInput:
+      type: object
+      description: |
+        Fields accepted when updating a return order. Only `note` and `items` can be changed;
+        `name`, `extra_name`, `order`, `warehouse` and `status` cannot, and are ignored if sent.
+      properties:
+        note:
+          type: string
+          nullable: true
+          description: Note. Omitted or `null` means unchanged; an empty string `""` clears it.
+        items:
+          type: array
+          nullable: true
+          minItems: 1
+          description: |
+            If provided, **replaces the whole set** of line items. Omitted or `null` means unchanged.
+            An empty array `[]` returns 422 `empty_product`.
+          items:
+            $ref: "#/components/schemas/ReturnOrderItemInput"
+
+    ReturnOrderItemInput:
+      type: object
+      description: A line item when creating or replacing the items of a return order.
+      required: [sku, inventory_type, quantity]
+      properties:
+        sku:
+          type: string
+          description: |
+            SKU of the returned product; it must be one of the merchant's products.
+
+            A retired (delisted) product does **not** return 404: returning a delisted product
+            against its source order (`order`) is a legitimate case, as long as the source order's
+            lines include that product. Choosing a retired product by hand with no matching
+            source line returns 422 `create_failed` / `update_failed` with
+            `return_order_items.product_id` set to `product_retired` in `errors`.
+            When a SKU belongs to both a live and a retired product, the live one is used.
+
+            Required. A missing, `null` or blank `sku` returns 422 `invalid_parameter` (`parameter`
+            is `items[N].sku`); a `sku` that has a value but matches no product returns 404
+            `record_not_found`.
+          example: "TEA-500"
+        inventory_type:
+          type: string
+          description: Inventory type (storage class) code; must be a type enabled for the merchant.
+          example: "GOOD"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+          description: Expected returned quantity. Must be a JSON integer; a string or a number with a fractional part returns 422 `invalid_parameter`.
+          example: 2
+        batch:
+          type: string
+          nullable: true
+          description: Batch number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date (`YYYY-MM-DD`).
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date (`YYYY-MM-DD`).
+        note:
+          type: string
+          nullable: true
+          description: Line item note.
+        identifier:
+          type: string
+          nullable: true
+          description: |
+            Line-level correlation key. Put the line number or line ID of your own document here
+            to map the return order line back to your system. GoWarehouse does not interpret it
+            and does not check uniqueness.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: |
+            Custom inventory attribute values for the returned line (stock-grouping dimensions
+            beyond batch / dates). Keys must be attribute names returned by
+            `GET /inventory_attribute_definitions`.
+
+            An undefined key is rejected (422 `create_failed` / `update_failed`, with
+            `errors.custom_attributes` set to `undefined_attribute`), and values of defined keys
+            are type-checked; `required` is **not** enforced. The field must be an object
+            (key-value); a string, number or array is rejected
+            (422 `invalid_parameter`, with `parameter` set to `items[N].custom_attributes`).
+
+            `items` is a full replacement and this field is rebuilt with each line: a line that
+            omits it, or sends `null`, is cleared (a later `GET` reads back `{}` when omitted and
+            `null` when `null` was sent) and the old value is **not** kept.
+            `items[].custom_attributes` of `GET /return_orders/{id}` outputs this field, so when you
+            update with "GET, change one line, PATCH the whole `items` back", send it back as
+            received; otherwise values entered in the back office by the merchant or warehouse
+            staff are wiped.
+          example:
+            lot: "A-01"
+
     ReturnOrder:
       type: object
       description: Return order header fields (shared by list and detail; detail adds `items` / `unplanned_items` / `return_receipts`).
@@ -6161,6 +8017,11 @@ components:
           type: string
           description: Return order name.
           example: "RO-20260610-001"
+        extra_name:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Other / secondary document number, matching the "Other order number" field in the merchant admin; up to 255 characters.
         status:
           type: string
           description: Current return order status.
@@ -6448,6 +8309,315 @@ components:
           description: Quantity received, aggregated across return receipts.
           example: 4
 
+    # -- Work order schemas --
+
+    WorkOrder:
+      type: object
+      description: |
+        A work order: a production order that turns input items (`input_items`) into output items
+        (`output_items`). Contains no processing fee fields.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique identifier.
+        name:
+          type: string
+          description: Work order number (unique within the merchant).
+          example: "WO-20260610-001"
+        status:
+          type: string
+          description: |
+            Work order status, using the platform's internal status names directly.
+            - `draft` — draft: not yet allocated and holding no stock. A work order created through this API always starts here, and this is the only status the merchant can edit or withdraw.
+            - `out_of_stock` — short of stock: when the warehouse side allocated, stock could not cover the requirement and nothing is locked.
+            - `allocated` — allocated: the warehouse side has confirmed the allocation and stock for the input items is locked.
+            - `processing` — in processing: already in warehouse operations.
+            - `completed` — finished.
+            - `canceled` — canceled (by the warehouse side).
+
+            Every status other than `draft` is the result of the warehouse side moving the work order forward; the merchant side can only read it with `GET`.
+          enum:
+            - draft
+            - out_of_stock
+            - allocated
+            - processing
+            - completed
+            - canceled
+          example: "draft"
+        warehouse_id:
+          type: string
+          format: uuid
+          description: Processing warehouse ID.
+        warehouse:
+          type: string
+          description: Processing warehouse name.
+          example: "Taipei Warehouse"
+        scheduled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Scheduled processing time.
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Completion time.
+        notes:
+          type: string
+          nullable: true
+          description: Notes.
+        production_inbound_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            ID of the completion inbound. The actual finished quantity (received quantity) is on that
+            inbound — fetch it with `GET /inbounds/{id}`; the work order's own `output_items` only carry
+            planned quantities.
+        production_inbound:
+          type: string
+          nullable: true
+          description: Number of the completion inbound.
+        created_at:
+          type: string
+          format: date-time
+          description: Creation time.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update time.
+        input_items:
+          type: array
+          description: Input items (materials).
+          items:
+            $ref: "#/components/schemas/WorkOrderInputItem"
+        output_items:
+          type: array
+          description: Output items (finished goods, planned quantities only).
+          items:
+            $ref: "#/components/schemas/WorkOrderItem"
+
+    WorkOrderItem:
+      type: object
+      description: A work order item.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The document line's own ID (not a product or inventory ID). It changes when `items` is replaced.
+        sku:
+          type: string
+          description: Product SKU.
+        product_name:
+          type: string
+          description: Product name.
+        inventory_type:
+          type: string
+          description: Inventory type code.
+        quantity:
+          type: integer
+          description: Quantity (the required quantity for input items, the planned quantity for output items).
+          example: 10
+        batch:
+          type: string
+          nullable: true
+          description: Batch number.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: Expiration date.
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: Manufacturing date.
+        note:
+          type: string
+          nullable: true
+          description: Item note.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Custom attribute values.
+
+    WorkOrderInputItem:
+      description: An input item — `WorkOrderItem` plus the allocation result.
+      allOf:
+        - $ref: "#/components/schemas/WorkOrderItem"
+        - type: object
+          properties:
+            allocated_quantity:
+              type: integer
+              description: |
+                The quantity currently still reserved (active allocations not yet consumed by processing). It is
+                produced when the warehouse side confirms the allocation and cannot be written by the merchant.
+                Allocation is all-or-nothing: it is `0` for `draft` (not yet allocated), `out_of_stock` (short of stock,
+                the stock locked for the order was released as a whole) and `canceled`; for `allocated` and
+                `processing` it is the quantity the warehouse allocated; for `completed` it is `0` again because
+                the allocation has been consumed by processing and is no longer reserved.
+
+    WorkOrderCreateInput:
+      type: object
+      description: Fields accepted when creating a work order. Fields not listed (including any fee field) are ignored.
+      required: [name, items]
+      properties:
+        name:
+          type: string
+          description: |
+            Work order number. Required and unique within the merchant; it can serve as an idempotency key: resending the
+            same name returns `422 validation_failed` (`errors.name[].message` is `taken`); when two requests with the
+            same name arrive at the same time, the later one may return `422 duplicate_record`.
+        warehouse:
+          type: string
+          nullable: true
+          description: Processing warehouse name; must be a warehouse the merchant works with. Defaults to the merchant's default warehouse. While the work order is still a `draft` it can be changed with `PATCH`.
+        scheduled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Scheduled processing time (ISO 8601). A malformed value returns `422 invalid_parameter`.
+        notes:
+          type: string
+          nullable: true
+          description: Notes.
+        items:
+          type: array
+          minItems: 1
+          description: Items. At least one entry, and at least one must have `role` `input`.
+          items:
+            $ref: "#/components/schemas/WorkOrderItemInput"
+
+    WorkOrderUpdateInput:
+      type: object
+      description: |
+        Fields accepted when updating a work order, all optional; omitted or `null` fields are left unchanged.
+        Fields not listed (including any fee field and `status`) are ignored.
+      properties:
+        name:
+          type: string
+          description: Work order number (unique within the merchant).
+        warehouse:
+          type: string
+          nullable: true
+          description: |
+            Change to another warehouse the merchant works with (a draft has no allocation and holds no stock, so moving it
+            is safe). Omitting it, sending `null` or an empty string, or sending the current warehouse name all mean no
+            change; a name that cannot be found, or a warehouse the merchant does not work with, returns `404 record_not_found`.
+        scheduled_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Scheduled processing time (ISO 8601).
+        notes:
+          type: string
+          nullable: true
+          description: Notes.
+        items:
+          type: array
+          description: |
+            Replace-all semantics: not sending this key = items unchanged; once sent (including an empty
+            array) the new list fully replaces the existing items, and every replacement issues new item ids.
+            An empty array returns `422 empty_product`; at least one item must have `role` `input`.
+          items:
+            $ref: "#/components/schemas/WorkOrderItemInput"
+
+    WorkOrderItemInput:
+      type: object
+      description: An item when creating or updating a work order.
+      required: [sku, role, quantity, inventory_type]
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+          description: |
+            Always ignored. `items` is a whole-list replacement: the list you send is the complete set of items after the
+            update, and every replacement issues **new** item ids. Sending one item back with its `id` does **not**
+            edit that item in place; all other input and output items on the work order are removed.
+        sku:
+          type: string
+          description: Product SKU (the merchant's own, non-retired products only).
+          example: "TEA-500"
+        role:
+          type: string
+          enum: [input, output]
+          description: '`input` is material to be consumed (the warehouse side locks stock for it when it allocates); `output` is a finished good.'
+        quantity:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: |
+            Quantity. **Required, and must be an integer** (0 to 2147483647); omitting it returns
+            `422 invalid_parameter` on both roles. On `role: input` it must be at least 1 (0 is rejected), while
+            `role: output` may be an explicit 0. A fractional value, a
+            scientific-notation string (such as `"1e3"`) or a value above the limit also returns
+            `422 invalid_parameter` and is never truncated.
+          example: 10
+        inventory_type:
+          type: string
+          description: Inventory type code. Required; must be an existing code in the organization.
+          example: "GOOD"
+        batch:
+          type: string
+          nullable: true
+          description: |
+            Batch number. On an input item the batch is a **condition the warehouse uses to match stock when it allocates**
+            (an `output` item's value is only planned):
+            - Given: only stock with exactly the same batch is allocated. The reserved value `NO_BATCH` means only stock
+              that has **no batch** (regardless of the policy below).
+            - Omitted (missing, `null` or an empty string): this is **not always "unrestricted"**; it follows the merchant's
+              "fulfillment lot policy" (`fulfillment_lot_policy`, default `flexible`): with `flexible` the batch is not restricted and the
+              system picks by FEFO / FIFO; with `strict` only stock that has **no batch** is allocated.
+            Under the `strict` policy there is no way to express "any batch", so merchants that manage batches should
+            send the batch they want on every input item.
+        expiration_date:
+          type: string
+          format: date
+          nullable: true
+          description: |
+            Expiration date (`YYYY-MM-DD`); a malformed value returns `422 invalid_parameter`. On an input item the expiration
+            date is a **condition the warehouse uses to match stock when it allocates**:
+            - Given: only stock with exactly the same expiration date is allocated (an equality match, not "expires no earlier than").
+            - Omitted: **not restricted**, and not affected by the fulfillment lot policy. If the merchant has an expiration rule on that
+              inventory type (keeping a minimum remaining shelf life by days or by ratio), stock with too little shelf life left is
+              still excluded (stock without an expiration date is unaffected).
+        manufacturing_date:
+          type: string
+          format: date
+          nullable: true
+          description: |
+            Manufacturing date (`YYYY-MM-DD`); a malformed value returns `422 invalid_parameter`. On an input item it is a
+            **condition the warehouse uses to match stock when it allocates**, with the same semantics as `batch`:
+            - Given: only stock with exactly the same manufacturing date is allocated.
+            - Omitted: follows the merchant's fulfillment lot policy — `flexible` (default) is not restricted; `strict` only allocates stock that has **no manufacturing date**.
+        note:
+          type: string
+          nullable: true
+          description: Item note.
+        custom_attributes:
+          type: object
+          nullable: true
+          additionalProperties:
+            oneOf:
+              - type: string
+                nullable: true
+              - type: boolean
+          description: |
+            Inventory custom attribute values; keys should be attribute names returned by
+            `GET /inventory_attribute_definitions`. Must be an object or `null`; arrays, strings and other types return
+            `422 invalid_parameter` (`interpolations.parameter` is `items[i].custom_attributes`).
+            Each value must be a string, boolean or `null`; a number (integer or decimal), array or object returns
+            `422 invalid_parameter` (`interpolations.parameter` is `items[i].custom_attributes.<key>`).
+            A key the merchant has not defined returns `422 validation_failed`
+            (`errors.custom_attributes[].message` is `undefined_attribute`).
+
+            On an input item the custom attributes are a **condition the warehouse uses to match stock when it allocates**: a key with a
+            value only matches stock whose attribute is exactly that value; a key that is `null` or an empty string counts as
+            unspecified, with the same semantics as `batch` — `flexible` (default) is not restricted, `strict` only allocates stock whose attribute is empty.
+
     # -- Webhook schemas --
 
     WebhookInput:
@@ -6457,7 +8627,7 @@ components:
       properties:
         api_version:
           type: string
-          enum: ["v1", "2026-09", "2026-10"]
+          enum: ["v1", "2026-09", "2026-10", "2026-11"]
           default: "v1"
           description: Event format version, independent of the request URL and token. Defaults to v1 when omitted on creation; omission or null on update preserves the value. Unsupported versions return 422.
         name:
@@ -6475,9 +8645,10 @@ components:
         events:
           type: array
           description: |
-            Subscribed events. Currently available: order.shipped / order.cancelled /
+            Subscribed events. Currently available: order.created / order.shipped / order.cancelled /
             inbound.completed / shipment.shipped / shipment.status_changed /
-            inventory.updated / return_receipt.verified / return_order.received.
+            inventory.updated / return_receipt.verified / return_order.received /
+            fulfillment.updated.
 
             `inventory.updated` has different delivery semantics from the other
             events: it is a debounced (product, warehouse) sellable-level snapshot
@@ -6492,9 +8663,14 @@ components:
             carries `data.return_receipt_id`. Call `GET /return_orders/{id}` for
             the complete receipt breakdown. Blind receipts without a return order
             are outside this Return Orders webhook contract.
+
+            `fulfillment.updated` fires when a fulfillment's status, warehouse, shipping type or delivery
+            data changes net; one operation sends one event carrying the committed snapshot
+            (`FulfillmentEvent`). A fulfillment `id` can change when an order edit rebuilds fulfillments or
+            fulfillments merge; track by `order_ids`.
           items:
             type: string
-            enum: [order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received]
+            enum: [order.created, order.shipped, order.cancelled, inbound.completed, shipment.shipped, shipment.status_changed, inventory.updated, return_receipt.verified, return_order.received, fulfillment.updated]
 
     Webhook:
       type: object
@@ -6502,7 +8678,7 @@ components:
       properties:
         api_version:
           type: string
-          enum: ["v1", "2026-09", "2026-10"]
+          enum: ["v1", "2026-09", "2026-10", "2026-11"]
           description: Version used for new events in this subscription; saved events retain their version on redelivery.
         id:
           type: string
@@ -6588,6 +8764,16 @@ components:
         interval).
         This section describes event data for api_version=v1. The subscription selects this independently of the management API URL.
       properties:
+        context:
+          type: object
+          readOnly: true
+          description: Native order duplication emits order.created with this provenance; ordinary creation and historical deliveries omit it. It is persisted and signed with the event snapshot, not editable order metadata or a GET order field. Duplication retains all items, including zero-price gifts; consumers decide whether to run their automation again.
+          properties:
+            duplicated_from_order_id:
+              type: string
+              format: uuid
+              readOnly: true
+              description: UUID of the immediate source order, not the earliest ancestor; supplied by the platform duplication workflow.
         event:
           type: string
           example: order.shipped
@@ -6619,14 +8805,170 @@ components:
             return_receipt.verified /
             return_order.received → ReturnOrderEvent (return-order header + item
             aggregates; `data.id` is the return order ID and receipt events also
-            carry `data.return_receipt_id`).
+            carry `data.return_receipt_id`),
+            fulfillment.updated → FulfillmentEvent (committed fulfillment snapshot;
+            `data.source_warehouse_id` on a warehouse transfer).
           oneOf:
             - $ref: "#/components/schemas/Order"
             - $ref: "#/components/schemas/Inbound"
             - $ref: "#/components/schemas/Shipment"
             - $ref: "#/components/schemas/InventoryLevel"
             - $ref: "#/components/schemas/ReturnOrderEvent"
+            - $ref: "#/components/schemas/FulfillmentEvent"
 
+    FulfillmentEvent:
+      type: object
+      description: |
+        Event payload of the `fulfillment.updated` webhook: the committed snapshot of the fulfillment,
+        without before/after values. Sent when the fulfillment's status, warehouse, shipping type or
+        delivery data (recipient, destination, scheduled shipping date, delivery date and time slot; the
+        order note does not count) changes net; one operation sends one event. Fulfillments created with
+        the order, deleted fulfillments, and work order / stock transfer fulfillments send nothing.
+
+        A fulfillment `id` can change when an order edit rebuilds the fulfillments or fulfillments merge
+        (and splitting, detaching or backorder peeling creates new fulfillments). It only identifies the
+        current fulfillment and is not a long-term key: track by `order_ids`. A rebuild that leaves the
+        content unchanged (for example, only the order note changed) sends no event, and deleted
+        fulfillments send no event either, so a stored fulfillment id may no longer exist.
+
+        Events may repeat or arrive out of order: `updated_at` (millisecond precision) never decreases per
+        fulfillment, but two events can carry the same value. Discard only an event older than the one you
+        have; on an equal value, re-read the current state instead of treating the event as stale.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Fulfillment ID. Can change when an order edit rebuilds fulfillments or fulfillments merge; see the schema description.
+        number:
+          type: string
+          nullable: true
+          description: Fulfillment number.
+        name:
+          type: string
+          nullable: true
+          description: Fulfillment name.
+        status:
+          type: string
+          description: Fulfillment status.
+          enum: [pending, allocated, partial_allocated, out_of_stock, processing, shipped, canceled]
+        order_ids:
+          type: array
+          description: IDs of the orders the fulfillment items belong to (sorted, unique); a fulfillment can combine several orders.
+          items:
+            type: string
+            format: uuid
+        warehouse_id:
+          type: string
+          format: uuid
+          description: Current fulfilling warehouse ID.
+        warehouse:
+          type: string
+          nullable: true
+          description: Current fulfilling warehouse name.
+        source_warehouse_id:
+          type: string
+          nullable: true
+          format: uuid
+          description: Warehouse before this transfer; for a fulfillment split to another warehouse, the original fulfillment's warehouse. Null when the warehouse did not change.
+        shipping_type_id:
+          type: string
+          nullable: true
+          format: uuid
+          description: Shipping type ID.
+        shipping_type:
+          type: string
+          nullable: true
+          description: Shipping type code.
+        delivery:
+          type: object
+          nullable: true
+          description: Current delivery data (recipient, destination, scheduled shipping date, delivery date and time slot); the custom delivery address when the fulfillment has one. Null for a Shopee unpacked batch (several buyers).
+          properties:
+            receiver_name:
+              type: string
+              nullable: true
+            phone:
+              type: string
+              nullable: true
+            email:
+              type: string
+              nullable: true
+            country_code:
+              type: string
+              nullable: true
+            state:
+              type: string
+              nullable: true
+            city:
+              type: string
+              nullable: true
+            district:
+              type: string
+              nullable: true
+            address:
+              type: string
+              nullable: true
+            postal_code:
+              type: string
+              nullable: true
+            convenience_store_code:
+              type: string
+              nullable: true
+            scheduled_shipping_date:
+              type: string
+              nullable: true
+              description: Scheduled shipping date (YYYY-MM-DD).
+            delivery_date:
+              type: string
+              nullable: true
+              description: Requested delivery date (YYYY-MM-DD).
+            delivery_time:
+              type: string
+              nullable: true
+              description: Requested delivery time slot.
+        items:
+          type: array
+          description: Fulfillment items.
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                format: uuid
+                description: Fulfillment item ID.
+              order_item_id:
+                type: string
+                nullable: true
+                format: uuid
+                description: Order item ID.
+              product_id:
+                type: string
+                format: uuid
+                description: Product ID.
+              sku:
+                type: string
+                nullable: true
+                description: Product SKU.
+              quantity:
+                type: integer
+                description: Quantity to ship.
+              allocated_quantity:
+                type: integer
+                description: Allocated quantity still reserved; 0 after shipping consumes the allocation.
+              status:
+                type: string
+                nullable: true
+                description: Item allocation status.
+                enum: [pending, allocated, out_of_stock, non_inventoried, canceled]
+        created_at:
+          type: string
+          format: date-time
+          description: Fulfillment creation time.
+        updated_at:
+          type: string
+          format: date-time
+          description: Advanced when the event is sent; millisecond precision. Never decreases per fulfillment, but consecutive events can carry the same value; re-read the current state on an equal value instead of discarding it as stale.
+      required: [id, number, name, status, order_ids, warehouse_id, warehouse, source_warehouse_id, shipping_type_id, shipping_type, delivery, items, created_at, updated_at]
     InventoryLevel:
       type: object
       description: |
@@ -6654,6 +8996,12 @@ components:
         The webhook is delivered debounced and is idempotent under at-least-once delivery —
         receivers should overwrite with the latest values, never accumulate.
       properties:
+        product_retired_at:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: Product retirement time, or null for a live product. Use the product ID as stable identity across retirement and SKU reuse.
         product_id:
           type: string
           format: uuid
